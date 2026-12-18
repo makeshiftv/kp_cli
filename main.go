@@ -105,7 +105,9 @@ func run(args []string) error {
 
 	if cmd == "ls" {
 		for _, it := range v.Items {
-			fmt.Println(it.Path())
+			if !it.Trashed {
+				fmt.Println(it.Path())
+			}
 		}
 		return nil
 	}

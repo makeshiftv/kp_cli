@@ -37,13 +37,15 @@ type Vault struct {
 	Items    []Item
 	Folders  []Folder // root first, then by path
 	db       *kp.Database
+	keyfile  string // path of the key file in use, "" for none (for display)
 	diskSum  [32]byte
 }
 
 // Folder is a KeePass group. Like Item, its pointer is only valid until the next reindex.
 type Folder struct {
-	G    *kp.Group
-	Path string // "" for the root group, else "Work/Dev"
+	G       *kp.Group
+	Path    string // "" for the root group, else "Work/Dev"
+	Trashed bool   // the recycle bin or a folder inside it
 }
 
 // Name is the display name; the root shows as "Root" whatever it is called.
@@ -75,9 +77,10 @@ func (v *Vault) Folder(path string) (Folder, bool) {
 // Item is a flattened view of one entry. Pointers go into the db tree and are
 // invalidated by any structural change; reindex() rebuilds them.
 type Item struct {
-	E     *kp.Entry
-	G     *kp.Group
-	Group string // "Work/Dev", empty for entries directly in the root group
+	E       *kp.Entry
+	G       *kp.Group
+	Group   string // "Work/Dev", empty for entries directly in the root group
+	Trashed bool   // in the recycle bin: left out of search, ls and Find, like keepassxc-cli
 }
 
 func (it Item) Title() string { return it.E.GetTitle() }
@@ -105,6 +108,7 @@ func Create(path, password string) error {
 	root.Name = "Root"
 	db.Content.Root.Groups = []kp.Group{root} // drop the library's "Sample Entry"
 	db.Content.Meta.DatabaseName = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	db.Content.Meta.RecycleBinEnabled = w.NewBoolWrapper(true) // KeePassXC's default
 	if err := db.LockProtectedEntries(); err != nil {
 		return err
 	}
@@ -146,7 +150,35 @@ func Open(path, password, keyfile string) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
+	creds, err := credentials(password, keyfile)
+	if err != nil {
+		return nil, err
+	}
+	db := kp.NewDatabase()
+	db.Credentials = creds
+	if err := kp.NewDecoder(bytes.NewReader(raw)).Decode(db); err != nil {
+		return nil, fmt.Errorf("cannot open database (wrong password or key file?): %w", err)
+	}
+	if err := db.UnlockProtectedEntries(); err != nil {
+		return nil, err
+	}
+	if m := db.Content.Meta; !m.RecycleBinEnabled.Bool { // kp always uses the bin; the next save writes this
+		now := w.Now()
+		m.RecycleBinEnabled, m.SettingsChanged = w.NewBoolWrapper(true), &now
+	}
+	v := &Vault{Path: path, db: db, keyfile: keyfile, diskSum: sha256.Sum256(raw)}
+	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err != nil {
+		v.ReadOnly = true // no write permission (or locked by the OS): browse only
+	} else {
+		f.Close()
+	}
+	v.reindex()
+	return v, nil
+}
+
+func credentials(password, keyfile string) (*kp.DBCredentials, error) {
 	var creds *kp.DBCredentials
+	var err error
 	switch {
 	case keyfile != "" && password == "":
 		creds, err = kp.NewKeyCredentials(keyfile)
@@ -158,22 +190,99 @@ func Open(path, password, keyfile string) (*Vault, error) {
 	if err != nil {
 		return nil, fmt.Errorf("key file: %w", err)
 	}
-	db := kp.NewDatabase()
-	db.Credentials = creds
-	if err := kp.NewDecoder(bytes.NewReader(raw)).Decode(db); err != nil {
-		return nil, fmt.Errorf("cannot open database (wrong password or key file?): %w", err)
+	return creds, nil
+}
+
+// KeyFile is the path of the key file the database is opened with, "" for none.
+func (v *Vault) KeyFile() string { return v.keyfile }
+
+// ChangePassword sets a new master password and saves. The key file part of the
+// key is kept as it is (already hashed: the file itself isn't read again). With a
+// key file, an empty password means "key file only".
+func (v *Vault) ChangePassword(pw string) error {
+	c := *v.db.Credentials
+	if pw == "" && c.Key == nil {
+		return errors.New("choose a master password")
 	}
-	if err := db.UnlockProtectedEntries(); err != nil {
-		return nil, err
+	c.Passphrase = nil
+	if pw != "" {
+		h := sha256.Sum256([]byte(pw))
+		c.Passphrase = h[:]
 	}
-	v := &Vault{Path: path, db: db, diskSum: sha256.Sum256(raw)}
-	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err != nil {
-		v.ReadOnly = true // no write permission (or locked by the OS): browse only
-	} else {
+	return v.setCredentials(&c)
+}
+
+// ChangeKeyFile replaces the key file part of the master key ("" removes it),
+// keeping the password, and saves.
+func (v *Vault) ChangeKeyFile(path string) error {
+	c := *v.db.Credentials
+	c.Key = nil
+	if path != "" {
+		key, err := kp.ParseKeyFile(path)
+		if err != nil {
+			return fmt.Errorf("key file: %w", err)
+		}
+		c.Key = key
+	} else if c.Passphrase == nil {
+		return errors.New("set a master password before removing the key file")
+	}
+	if err := v.setCredentials(&c); err != nil {
+		return err
+	}
+	v.keyfile = path
+	return nil
+}
+
+// setCredentials saves with a new master key; on a failed save the old one stays in effect.
+func (v *Vault) setCredentials(c *kp.DBCredentials) error {
+	if v.ReadOnly {
+		return ErrReadOnly
+	}
+	old, meta := v.db.Credentials, v.db.Content.Meta
+	oldChanged := meta.MasterKeyChanged
+	now := w.Now()
+	v.db.Credentials, meta.MasterKeyChanged = c, &now
+	if err := v.Save(); err != nil {
+		v.db.Credentials, meta.MasterKeyChanged = old, oldChanged
+		return err
+	}
+	return nil
+}
+
+// GenerateKeyFile writes a new random key file in KeePassXC's format (XML 2.0,
+// .keyx). It never overwrites a file.
+func GenerateKeyFile(path string) error {
+	key := make([]byte, 32)
+	rand.Read(key)
+	sum := sha256.Sum256(key)
+	hx := fmt.Sprintf("%X", key)
+	var g []string
+	for i := 0; i < len(hx); i += 8 {
+		g = append(g, hx[i:i+8])
+	}
+	body := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<KeyFile>
+    <Meta>
+        <Version>2.0</Version>
+    </Meta>
+    <Key>
+        <Data Hash="%X">
+            %s
+            %s
+        </Data>
+    </Key>
+</KeyFile>
+`, sum[:4], strings.Join(g[:4], " "), strings.Join(g[4:], " "))
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(body); err != nil {
 		f.Close()
+		os.Remove(path)
+		return err
 	}
-	v.reindex()
-	return v, nil
+	return f.Close()
 }
 
 func (v *Vault) Name() string { return filepath.Base(v.Path) }
@@ -181,26 +290,23 @@ func (v *Vault) Name() string { return filepath.Base(v.Path) }
 func (v *Vault) reindex() {
 	v.Items = v.Items[:0]
 	v.Folders = v.Folders[:0]
-	meta := v.db.Content.Meta
-	var walk func(g *kp.Group, path string)
-	walk = func(g *kp.Group, path string) {
-		if meta != nil && meta.RecycleBinEnabled.Bool && !meta.RecycleBinUUID.IsZero() && g.UUID.Compare(meta.RecycleBinUUID) {
-			return // same as keepassxc-cli search: trash is not listed
-		}
-		v.Folders = append(v.Folders, Folder{G: g, Path: path})
+	var walk func(g *kp.Group, path string, trashed bool)
+	walk = func(g *kp.Group, path string, trashed bool) {
+		trashed = trashed || v.IsBin(g)
+		v.Folders = append(v.Folders, Folder{G: g, Path: path, Trashed: trashed})
 		for i := range g.Entries {
-			v.Items = append(v.Items, Item{E: &g.Entries[i], G: g, Group: path})
+			v.Items = append(v.Items, Item{E: &g.Entries[i], G: g, Group: path, Trashed: trashed})
 		}
 		for i := range g.Groups {
 			sub := g.Groups[i].Name
 			if path != "" {
 				sub = path + "/" + sub
 			}
-			walk(&g.Groups[i], sub)
+			walk(&g.Groups[i], sub, trashed)
 		}
 	}
 	for i := range v.db.Content.Root.Groups {
-		walk(&v.db.Content.Root.Groups[i], "") // root group name is not part of paths
+		walk(&v.db.Content.Root.Groups[i], "", false) // root group name is not part of paths
 	}
 	slices.SortStableFunc(v.Items, func(a, b Item) int {
 		return strings.Compare(strings.ToLower(a.Path()), strings.ToLower(b.Path()))
@@ -215,6 +321,9 @@ func (v *Vault) Find(q string) (Item, error) {
 	q = strings.TrimPrefix(q, "/")
 	var byTitle []Item
 	for _, it := range v.Items {
+		if it.Trashed {
+			continue
+		}
 		if it.Path() == q {
 			return it, nil
 		}
@@ -239,12 +348,64 @@ func (v *Vault) Find(q string) (Item, error) {
 // OTP is the raw `otp` attribute (KeePassXC stores an otpauth:// URI there).
 type Fields struct {
 	Title, UserName, Password, URL, Notes, OTP string
-	RemoveOTP                                  bool // drop TOTP in every format (otp, legacy TOTP Seed/Settings, TimeOtp-*)
+	RemoveOTP                                  bool   // drop TOTP in every format (otp, legacy TOTP Seed/Settings, TimeOtp-*)
+	Attrs                                      []Attr // custom attributes; nil leaves them untouched, non-nil replaces them
+}
+
+// Attr is a custom (user-defined) entry attribute, KeePassXC's "Additional attributes".
+type Attr struct {
+	Key, Value string
+	Protected  bool
 }
 
 func (it Item) Fields() Fields {
 	return Fields{Title: it.Get("Title"), UserName: it.Get("UserName"), Password: it.Get("Password"),
-		URL: it.Get("URL"), Notes: it.Get("Notes"), OTP: it.Get("otp")}
+		URL: it.Get("URL"), Notes: it.Get("Notes"), OTP: it.Get("otp"), Attrs: it.Attrs()}
+}
+
+// Attrs are the entry's custom attributes in file order. TOTP storage keys are
+// left out: the TOTP section manages them.
+func (it Item) Attrs() []Attr {
+	var out []Attr
+	for _, v := range it.E.Values {
+		if !reservedKey(v.Key) {
+			out = append(out, Attr{v.Key, v.Value.Content, v.Value.Protected.Bool})
+		}
+	}
+	return out
+}
+
+// reservedKey: a standard field or a TOTP storage key, not a custom attribute.
+func reservedKey(k string) bool {
+	switch k {
+	case "Title", "UserName", "Password", "URL", "Notes", "otp", "TOTP Seed", "TOTP Settings":
+		return true
+	}
+	return strings.HasPrefix(k, "TimeOtp-")
+}
+
+// CheckAttrs rejects attributes KeePassXC would refuse: empty, reserved or duplicate names.
+func CheckAttrs(attrs []Attr) error {
+	seen := map[string]bool{}
+	for _, a := range attrs {
+		switch {
+		case strings.TrimSpace(a.Key) == "":
+			return errors.New("attribute name is empty")
+		case reservedKey(a.Key):
+			return fmt.Errorf("%q is a reserved name", a.Key)
+		case seen[a.Key]:
+			return fmt.Errorf("attribute %q appears twice", a.Key)
+		}
+		seen[a.Key] = true
+	}
+	return nil
+}
+
+// same reports whether f would change nothing on an entry whose fields are o.
+func (f Fields) same(o Fields) bool {
+	return f.Title == o.Title && f.UserName == o.UserName && f.Password == o.Password && f.URL == o.URL &&
+		f.Notes == o.Notes && f.OTP == o.OTP && f.RemoveOTP == o.RemoveOTP &&
+		(f.Attrs == nil || slices.Equal(f.Attrs, o.Attrs))
 }
 
 // Update pushes the current entry state into history (as KeePassXC does), applies f,
@@ -253,7 +414,10 @@ func (v *Vault) Update(it Item, f Fields, to *kp.Group) error {
 	if v.ReadOnly {
 		return ErrReadOnly // refuse before touching the in-memory tree
 	}
-	changed := it.Fields() != f
+	if err := CheckAttrs(f.Attrs); err != nil {
+		return err
+	}
+	changed := !f.same(it.Fields())
 	moved := to != nil && to != it.G
 	if !changed && !moved {
 		return nil
@@ -335,6 +499,155 @@ func checkFolderName(parent *kp.Group, name string, self *kp.Group) error {
 	return nil
 }
 
+// ---------- delete and the recycle bin (as KeePassXC does it) ----------
+
+// The recycle bin is always on (Open turns it on) and can't be deleted or moved:
+// deleting puts things in it, deleting inside it is permanent.
+
+// IsBin reports whether g is the recycle bin.
+func (v *Vault) IsBin(g *kp.Group) bool {
+	m := v.db.Content.Meta
+	return !m.RecycleBinUUID.IsZero() && g.UUID.Compare(m.RecycleBinUUID)
+}
+
+// bin finds the recycle bin, creating it in the root group if it is missing.
+// Appending to the root may move the root's subgroups: take what you move out first.
+func (v *Vault) bin() *kp.Group {
+	root := &v.db.Content.Root.Groups[0]
+	if g := findGroup(root, v.IsBin); g != nil {
+		return g
+	}
+	g := kp.NewGroup()
+	g.Name, g.IconID = "Recycle Bin", 43 // KeePassXC's trash icon
+	g.EnableAutoType, g.EnableSearching = w.NewNullableBoolWrapper(false), w.NewNullableBoolWrapper(false)
+	root.Groups = append(root.Groups, g)
+	now := w.Now()
+	m := v.db.Content.Meta
+	m.RecycleBinUUID, m.RecycleBinChanged = g.UUID, &now
+	return &root.Groups[len(root.Groups)-1]
+}
+
+func findGroup(g *kp.Group, match func(*kp.Group) bool) *kp.Group {
+	if match(g) {
+		return g
+	}
+	for i := range g.Groups {
+		if f := findGroup(&g.Groups[i], match); f != nil {
+			return f
+		}
+	}
+	return nil
+}
+
+// forget records a permanent delete so KeePassXC's merge doesn't bring the object back.
+func (v *Vault) forget(id kp.UUID, at w.TimeWrapper) {
+	r := v.db.Content.Root
+	r.DeletedObjects = append(r.DeletedObjects, kp.DeletedObjectData{UUID: id, DeletionTime: &at})
+}
+
+func (v *Vault) forgetGroup(g *kp.Group, at w.TimeWrapper) {
+	v.forget(g.UUID, at)
+	for _, e := range g.Entries {
+		v.forget(e.UUID, at)
+	}
+	for i := range g.Groups {
+		v.forgetGroup(&g.Groups[i], at)
+	}
+}
+
+// DeleteEntry moves the entry to the recycle bin, or deletes it for good when it
+// is already there or the bin is off, and saves.
+func (v *Vault) DeleteEntry(it Item) error {
+	if v.ReadOnly {
+		return ErrReadOnly
+	}
+	i := slices.IndexFunc(it.G.Entries, func(x kp.Entry) bool { return x.UUID.Compare(it.E.UUID) })
+	e := it.G.Entries[i]
+	it.G.Entries = slices.Delete(it.G.Entries, i, i+1)
+	now := w.Now()
+	if !it.Trashed {
+		e.Times.LocationChanged = &now
+		bin := v.bin()
+		bin.Entries = append(bin.Entries, e)
+	} else {
+		v.forget(e.UUID, now)
+	}
+	return v.saveAndReindex()
+}
+
+// DeleteFolder moves the folder and everything in it to the recycle bin, or deletes
+// it for good when it is already there, and saves. The bin itself can't be deleted.
+func (v *Vault) DeleteFolder(f Folder) error {
+	if v.ReadOnly {
+		return ErrReadOnly
+	}
+	root := &v.db.Content.Root.Groups[0]
+	if f.G == root {
+		return errors.New("the root folder can't be deleted")
+	}
+	switch {
+	case v.IsBin(f.G):
+		return errors.New("the recycle bin can't be deleted")
+	case findGroup(f.G, v.IsBin) != nil: // a file where KeePassXC moved the bin into a folder
+		return errors.New("it contains the recycle bin")
+	}
+	recycle := !f.Trashed
+	g := v.takeGroup(f.G)
+	now := w.Now()
+	if recycle {
+		g.Times.LocationChanged = &now
+		bin := v.bin()
+		bin.Groups = append(bin.Groups, g)
+	} else {
+		v.forgetGroup(&g, now)
+	}
+	return v.saveAndReindex()
+}
+
+// takeGroup removes g from its parent and returns it. Pointers to g's later
+// siblings shift: look groups up again (by UUID) afterwards.
+func (v *Vault) takeGroup(g *kp.Group) kp.Group {
+	parent := v.parentOf(g)
+	i := slices.IndexFunc(parent.Groups, func(c kp.Group) bool { return c.UUID.Compare(g.UUID) })
+	out := parent.Groups[i]
+	parent.Groups = slices.Delete(parent.Groups, i, i+1)
+	return out
+}
+
+func (v *Vault) parentOf(g *kp.Group) *kp.Group {
+	return findGroup(&v.db.Content.Root.Groups[0], func(p *kp.Group) bool {
+		return slices.ContainsFunc(p.Groups, func(c kp.Group) bool { return c.UUID.Compare(g.UUID) })
+	})
+}
+
+// MoveFolder moves f and everything in it into folder `to` (e.g. back out of the
+// recycle bin) and saves.
+func (v *Vault) MoveFolder(f Folder, to *kp.Group) error {
+	if v.ReadOnly {
+		return ErrReadOnly
+	}
+	switch {
+	case f.G == &v.db.Content.Root.Groups[0]:
+		return errors.New("the root folder can't be moved")
+	case v.IsBin(f.G):
+		return errors.New("the recycle bin can't be moved")
+	case findGroup(f.G, func(g *kp.Group) bool { return g == to }) != nil:
+		return errors.New("a folder can't be moved into itself")
+	case v.parentOf(f.G) == to:
+		return nil
+	}
+	if err := checkFolderName(to, f.G.Name, nil); err != nil {
+		return err
+	}
+	toID := to.UUID
+	g := v.takeGroup(f.G)
+	to = findGroup(&v.db.Content.Root.Groups[0], func(c *kp.Group) bool { return c.UUID.Compare(toID) })
+	now := w.Now()
+	g.Times.LocationChanged = &now
+	to.Groups = append(to.Groups, g)
+	return v.saveAndReindex()
+}
+
 // NormalizeOTP turns a typed secret (default settings) or otpauth:// URI into
 // the `otp` attribute value KeePassXC writes. Empty input means "no TOTP".
 func NormalizeOTP(in, title, user string) (string, error) {
@@ -351,6 +664,9 @@ func (v *Vault) Add(g *kp.Group, f Fields) error {
 	if v.ReadOnly {
 		return ErrReadOnly // refuse before touching the in-memory tree
 	}
+	if err := CheckAttrs(f.Attrs); err != nil {
+		return err
+	}
 	if g == nil {
 		g = &v.db.Content.Root.Groups[0]
 	}
@@ -366,6 +682,17 @@ func applyFields(e *kp.Entry, f Fields) {
 	setValue(e, "Password", f.Password, true)
 	setValue(e, "URL", f.URL, false)
 	setValue(e, "Notes", f.Notes, false)
+	if f.Attrs != nil {
+		keep := map[string]bool{}
+		for _, a := range f.Attrs {
+			keep[a.Key] = true
+		}
+		e.Values = slices.DeleteFunc(e.Values, func(v kp.ValueData) bool { return !reservedKey(v.Key) && !keep[v.Key] })
+		for _, a := range f.Attrs {
+			setValue(e, a.Key, a.Value, a.Protected)
+			e.Values[e.GetIndex(a.Key)].Value.Protected = w.NewBoolWrapper(a.Protected)
+		}
+	}
 	if f.RemoveOTP {
 		e.Values = slices.DeleteFunc(e.Values, func(v kp.ValueData) bool {
 			return v.Key == "otp" || v.Key == "TOTP Seed" || v.Key == "TOTP Settings" || strings.HasPrefix(v.Key, "TimeOtp-")

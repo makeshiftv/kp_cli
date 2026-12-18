@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -35,6 +36,11 @@ type form struct {
 	genCur  int    // its focused row
 	genPw   string // its current suggestion
 	confirm string // set: Save asked this question; Save again writes, esc goes back
+	attrs   []attrRow
+
+	// moving: the form is only the folder picker, moving item (or mvFolder) on choose
+	moving   bool
+	mvFolder *Folder
 
 	// TOTP, like KeePassXC's "Set up TOTP": a secret, then Default / Steam / Custom.
 	secret                     textinput.Model
@@ -42,6 +48,63 @@ type form struct {
 	origOTP                    string // raw `otp` attribute when the editor opened
 	hadOTP                     bool   // entry had TOTP in any format
 	touched                    bool   // TOTP was changed; otherwise it's saved untouched
+}
+
+// attrRow is one custom attribute in the editor.
+type attrRow struct {
+	name, value textinput.Model
+	protected   bool
+	orig, shown string // the stored value and how the one-line input shows it (newlines, tabs flattened)
+}
+
+func newAttrRow(a Attr) attrRow {
+	r := attrRow{name: newInput("name", false), value: newInput("value", true), protected: a.Protected, orig: a.Value}
+	r.name.SetValue(a.Key)
+	r.value.SetValue(a.Value)
+	r.shown = r.value.Value()
+	return r
+}
+
+// attr is the row's attribute; an untouched multi-line value is kept as stored.
+func (r attrRow) attr() Attr {
+	v := r.value.Value()
+	if v == r.shown {
+		v = r.orig
+	}
+	return Attr{strings.TrimSpace(r.name.Value()), v, r.protected}
+}
+
+// attrAt maps an attribute slot to its row index.
+func (f *form) attrAt(slot int) (int, bool) {
+	i := (slot - sAttr0) / 2
+	return i, slot >= sAttr0 && i < len(f.attrs)
+}
+
+// attrIn is the input behind an attribute slot, nil for other slots.
+func (f *form) attrIn(slot int) *textinput.Model {
+	i, ok := f.attrAt(slot)
+	switch {
+	case !ok:
+		return nil
+	case (slot-sAttr0)%2 == 0:
+		return &f.attrs[i].name
+	}
+	return &f.attrs[i].value
+}
+
+// echo masks the password and protected attribute values unless revealed.
+func (f *form) echo() {
+	mode := textinput.EchoPassword
+	if f.reveal {
+		mode = textinput.EchoNormal
+	}
+	f.in[sPass].EchoMode = mode
+	for i := range f.attrs {
+		f.attrs[i].value.EchoMode = textinput.EchoNormal
+		if f.attrs[i].protected {
+			f.attrs[i].value.EchoMode = mode
+		}
+	}
 }
 
 // Slots are the focusable rows, top to bottom.
@@ -57,6 +120,8 @@ const (
 	sPeriod
 	sDigits
 	sNotes
+	sAddAttr
+	sAttr0 = 100 // attribute i: name sAttr0+2i, value sAttr0+2i+1
 )
 
 var (
@@ -76,7 +141,10 @@ func (f form) slots() []int {
 			s = append(s, sAlgo, sPeriod, sDigits)
 		}
 	}
-	return append(s, sNotes)
+	for i := range f.attrs {
+		s = append(s, sAttr0+2*i, sAttr0+2*i+1)
+	}
+	return append(s, sAddAttr, sNotes)
 }
 
 func (f form) otpSettings() OTPSettings {
@@ -149,6 +217,10 @@ func (m *model) openForm(add bool, it Item, focus int) tea.Cmd {
 	f.notes.CharLimit = 0
 	f.notes.EndOfBufferCharacter = ' '
 	f.notes.SetValue(vals.Notes)
+	for _, a := range vals.Attrs {
+		f.attrs = append(f.attrs, newAttrRow(a))
+	}
+	f.echo()
 	m.form, m.prompt.active = &f, false
 	if m.narrow() {
 		m.detail = true
@@ -163,7 +235,14 @@ func (m *model) formFocus(slot int) tea.Cmd {
 	}
 	m.form.secret.Blur()
 	m.form.notes.Blur()
+	for i := range m.form.attrs {
+		m.form.attrs[i].name.Blur()
+		m.form.attrs[i].value.Blur()
+	}
 	m.form.focus = slot
+	if in := m.form.attrIn(slot); in != nil {
+		return in.Focus()
+	}
 	switch {
 	case slot < 4:
 		return m.form.in[slot].Focus()
@@ -200,6 +279,30 @@ func (m *model) formAdjust(slot, d int) {
 	f.touched = true
 }
 
+func (m *model) addAttr() tea.Cmd {
+	r := newAttrRow(Attr{})
+	r.name.SetStyles(m.st.inputField)
+	r.value.SetStyles(m.st.inputField)
+	m.form.attrs = append(m.form.attrs, r)
+	m.form.echo()
+	return m.formFocus(sAttr0 + 2*(len(m.form.attrs)-1))
+}
+
+func (m *model) removeAttr(i int) tea.Cmd {
+	f := m.form
+	f.attrs = append(f.attrs[:i], f.attrs[i+1:]...)
+	f.err = ""
+	if i < len(f.attrs) {
+		return m.formFocus(sAttr0 + 2*i)
+	}
+	return m.formFocus(sAddAttr)
+}
+
+func (m *model) toggleProtect(i int) {
+	m.form.attrs[i].protected = !m.form.attrs[i].protected
+	m.form.echo()
+}
+
 func (m model) keyForm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.form.picking {
 		return m.keyPicker(msg)
@@ -227,12 +330,27 @@ func (m model) keyForm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.openPicker()
 			return m, nil
 		}
+		if m.form.focus == sAddAttr {
+			return m, m.addAttr()
+		}
+	case "ctrl+p":
+		if i, ok := m.form.attrAt(m.form.focus); ok {
+			m.toggleProtect(i)
+			return m, nil
+		}
+	case "ctrl+d":
+		if i, ok := m.form.attrAt(m.form.focus); ok {
+			return m, m.removeAttr(i)
+		}
 	case "esc":
 		m.form.active = false
 		return m, nil
 	case "ctrl+s":
 		return m.submitForm()
 	case "enter":
+		if m.form.focus == sAddAttr {
+			return m, m.addAttr()
+		}
 		if !inNotes {
 			return m.submitForm() // Enter saves; Notes takes newlines
 		}
@@ -266,6 +384,11 @@ func (m model) keyForm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m *model) updateFormInput(msg tea.Msg) tea.Cmd {
 	var cmd tea.Cmd
 	f := m.form
+	if in := f.attrIn(f.focus); in != nil {
+		*in, cmd = in.Update(msg)
+		f.err = ""
+		return cmd
+	}
 	switch {
 	case f.focus == sNotes:
 		f.notes, cmd = f.notes.Update(msg)
@@ -283,10 +406,7 @@ func (m *model) updateFormInput(msg tea.Msg) tea.Cmd {
 
 func (m *model) toggleFormReveal() {
 	m.form.reveal = !m.form.reveal
-	m.form.in[sPass].EchoMode = textinput.EchoPassword
-	if m.form.reveal {
-		m.form.in[sPass].EchoMode = textinput.EchoNormal
-	}
+	m.form.echo()
 }
 
 func (m model) submitForm() (tea.Model, tea.Cmd) {
@@ -298,6 +418,18 @@ func (m model) submitForm() (tea.Model, tea.Cmd) {
 	if f.Title == "" {
 		m.form.err = "Title is required"
 		return m, m.formFocus(sTitle)
+	}
+	f.Attrs = []Attr{}
+	for i, r := range m.form.attrs {
+		a := r.attr()
+		if a.Key == "" && a.Value == "" {
+			continue // a blank row is dropped
+		}
+		f.Attrs = append(f.Attrs, a)
+		if err := CheckAttrs(f.Attrs); err != nil {
+			m.form.err, m.form.confirm = err.Error(), ""
+			return m, m.formFocus(sAttr0 + 2*i)
+		}
 	}
 	if m.form.touched {
 		if strings.TrimSpace(m.form.secret.Value()) == "" {
@@ -363,7 +495,7 @@ func saveQuestion(fm *form, f Fields, dest string) string {
 		{"Title", f.Title != o.Title}, {"Username", f.UserName != o.UserName},
 		{"Password", f.Password != o.Password}, {"URL", f.URL != o.URL},
 		{"Folder", dest != fm.item.Group}, {"TOTP", f.OTP != fm.origOTP || f.RemoveOTP},
-		{"Notes", f.Notes != o.Notes},
+		{"Attributes", !slices.Equal(f.Attrs, o.Attrs)}, {"Notes", f.Notes != o.Notes},
 	} {
 		if c.diff {
 			changed = append(changed, c.name)
@@ -386,7 +518,7 @@ func (m model) hitForm(arg string) (tea.Model, tea.Cmd) {
 		a, ok := strings.CutPrefix(arg, "pk:")
 		switch {
 		case !ok || a == "close":
-			m.form.picking = false
+			m.closePicker()
 		case a == "ok":
 			m.pickChoose(m.form.pickCur)
 		default: // click selects, clicking the selected row picks it
@@ -404,6 +536,8 @@ func (m model) hitForm(arg string) (tea.Model, tea.Cmd) {
 		return m.hitGen(arg)
 	}
 	switch arg {
+	case "attr+":
+		return m, m.addAttr()
 	case "pick":
 		m.openPicker()
 		return m, m.formFocus(sFolder)
@@ -425,6 +559,19 @@ func (m model) hitForm(arg string) (tea.Model, tea.Cmd) {
 		return m, m.formFocus(slot)
 	}
 	slot, _ := strconv.Atoi(n)
+	switch kind {
+	case "attrx":
+		if slot < len(m.form.attrs) {
+			return m, m.removeAttr(slot)
+		}
+		return m, nil
+	case "attrp":
+		if slot < len(m.form.attrs) {
+			m.toggleProtect(slot)
+			return m, m.formFocus(sAttr0 + 2*slot + 1)
+		}
+		return m, nil
+	}
 	m.formAdjust(slot, map[string]int{"dec": -1, "inc": 1}[kind])
 	return m, m.formFocus(slot)
 }
@@ -493,11 +640,14 @@ func (m model) viewEditor(c *canvas, x, y, w, h int) {
 		c.put(ix+iw-lipgloss.Width(b), y, 3, b, "f:pick")
 		c.put(ix, y, 2, label(sFolder)+s.field.Width(fw).Render(ansi.Truncate(displayPath(f.dest), fw-3, "…")), "f:pick")
 	})
+	section := func(name string) {
+		add(-1, 1, func(y int) {
+			h := s.accent2.Bold(true).Render(name) + " "
+			c.put(ix, y, 2, h+s.rule.Render(strings.Repeat("─", max(iw-lipgloss.Width(h), 0))), "")
+		})
+	}
 	gap()
-	add(-1, 1, func(y int) {
-		h := s.accent2.Bold(true).Render("TOTP") + " "
-		c.put(ix, y, 2, h+s.rule.Render(strings.Repeat("─", max(iw-lipgloss.Width(h), 0))), "")
-	})
+	section("TOTP")
 	input(sSecret, f.secret)
 	if strings.TrimSpace(f.secret.Value()) != "" {
 		cycler(sMode, otpModes[f.mode])
@@ -526,6 +676,44 @@ func (m model) viewEditor(c *canvas, x, y, w, h int) {
 	}
 	gap()
 
+	// custom attributes: name | value, chips on the focused row only
+	section("Attributes")
+	nw := min(18, max(lw, iw/3))
+	for i, a := range f.attrs {
+		nameSlot, valSlot := sAttr0+2*i, sAttr0+2*i+1
+		add(nameSlot, 1, func(y int) {
+			focused := f.focus == nameSlot || f.focus == valSlot
+			bar, fw, cx := " ", iw-nw-1, ix+iw
+			if focused {
+				bar = s.bar.Render("▌")
+				prot := map[bool]string{true: "protected", false: "protect"}[a.protected]
+				for _, ch := range [][3]string{{"^d", "×", "f:attrx:"}, {"^p", prot, "f:attrp:"}} {
+					r := s.keyChip(ch[0], ch[1])
+					cx -= lipgloss.Width(r)
+					c.put(cx, y, 3, r, ch[2]+strconv.Itoa(i))
+					cx--
+					fw -= lipgloss.Width(r) + 1
+				}
+			}
+			name, val := a.name, a.value
+			fitInput(&name, max(nw-3, 3))
+			fitInput(&val, max(fw-3, 4))
+			c.put(ix, y, 2, s.field.Width(nw).Render(name.View()), "f:"+strconv.Itoa(nameSlot))
+			c.put(ix+nw, y, 2, bar, "")
+			c.put(ix+nw+1, y, 2, s.field.Width(max(fw, 6)).Render(val.View()), "f:"+strconv.Itoa(valSlot))
+		})
+	}
+	add(sAddAttr, 1, func(y int) {
+		bar := " "
+		if f.focus == sAddAttr {
+			bar = s.bar.Render("▌")
+		}
+		b := s.keyChip("⏎", "+ Add attribute")
+		c.put(ix+nw, y, 2, bar, "")
+		c.put(ix+nw+1, y, 3, b, "f:attr+")
+	})
+	gap()
+
 	// notes take whatever height is left (2-6 lines)
 	used := 0
 	for _, it := range items {
@@ -545,7 +733,7 @@ func (m model) viewEditor(c *canvas, x, y, w, h int) {
 	room := bodyBottom - bodyTop + 1
 	top, focusTop, focusH := 0, 0, 1
 	for _, it := range items {
-		if it.slot == f.focus {
+		if it.slot == f.focus || it.slot >= sAttr0 && it.slot == f.focus&^1 { // an attribute row holds two slots
 			focusTop, focusH = top, it.h
 		}
 		top += it.h
@@ -599,17 +787,29 @@ func (m *model) pickMove(d int) {
 }
 
 func (m *model) pickChoose(i int) {
+	if m.form.moving {
+		m.doMove(i)
+		return
+	}
 	if i >= 0 && i < len(m.vault.Folders) {
 		m.form.dest = m.vault.Folders[i].Path
 	}
 	m.form.picking = false
 }
 
+// closePicker goes back to the editor, or to the list when the picker was a move.
+func (m *model) closePicker() {
+	m.form.picking = false
+	if m.form.moving {
+		m.form.active = false
+	}
+}
+
 func (m model) keyPicker(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	n := len(m.vault.Folders)
 	switch msg.String() {
 	case "esc":
-		m.form.picking = false
+		m.closePicker()
 	case "up", "k":
 		m.pickMove(-1)
 	case "down", "j":
@@ -635,7 +835,15 @@ func (m model) viewPicker(c *canvas, x, y, w, h int) {
 	s, f, folders := m.st, m.form, m.vault.Folders
 	c.put(x, y, 1, s.pane(true).Width(w).Height(h).Render(""), "f:pk:pane")
 	iw, ix := w-4, x+2
-	c.put(ix, y+1, 2, s.bigTitle.Render("Choose a folder"), "")
+	title, btn := "Choose a folder", "Choose ⏎"
+	if f.moving {
+		name := f.item.Title()
+		if f.mvFolder != nil {
+			name = f.mvFolder.Name()
+		}
+		title, btn = fmt.Sprintf("Move %q to", name), "Move here ⏎"
+	}
+	c.put(ix, y+1, 2, s.bigTitle.Render(ansi.Truncate(title, iw-12, "…")), "")
 
 	rows := min(h-6, m.pickRows())
 	off := max(f.pickCur-rows+1, 0)
@@ -665,7 +873,7 @@ func (m model) viewPicker(c *canvas, x, y, w, h int) {
 		c.put(ix+iw-lipgloss.Width(more), y+1, 2, more, "")
 	}
 	by := y + h - 2
-	ok := s.btn("Choose ⏎")
+	ok := s.btn(btn)
 	c.put(ix, by, 3, ok, "f:pk:ok")
 	c.put(ix+lipgloss.Width(ok)+1, by, 3, s.ghost("Back", "esc"), "f:pk:close")
 }

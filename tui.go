@@ -23,7 +23,20 @@ const (
 	modalNone modal = iota
 	modalSettings
 	modalTheme
+	modalPassword // change the master password, over the settings screen
+	modalKeyFile  // change the key file, over the settings screen
 )
+
+// settingsRows: theme, rounded buttons, clipboard clear, auto-lock, master password, key file.
+const settingsRows = 6
+
+// credDlg is the master password or key file dialog.
+type credDlg struct {
+	in    [2]textinput.Model // new password, confirm | key file path
+	focus int
+	err   string
+	note  string // key file dialog: what ^g did
+}
 
 type (
 	tickMsg     time.Time
@@ -76,6 +89,7 @@ type model struct {
 	cur, off  int
 	detail    bool // narrow layout: detail pane open
 	reveal    bool
+	delAsk    string // set: the detail pane asks to delete the selected row
 
 	modal modal
 	// form and st are pointers so model stays under Go's 64 KB limit for stack
@@ -83,7 +97,8 @@ type model struct {
 	form    *form
 	genOpts GenOpts // password generator settings, kept for the session
 	setCur  int
-	drag    bool // dragging the list/pane divider
+	pwc     *credDlg // set while modalPassword or modalKeyFile is open
+	drag    bool     // dragging the list/pane divider
 	prompt  prompt
 
 	themeCur  int
@@ -171,6 +186,10 @@ func (m *model) applyTheme() {
 	}
 	m.form.secret.SetStyles(m.st.inputField)
 	m.form.notes.SetStyles(m.st.area)
+	for i := range m.form.attrs {
+		m.form.attrs[i].name.SetStyles(m.st.inputField)
+		m.form.attrs[i].value.SetStyles(m.st.inputField)
+	}
 }
 
 func (m *model) startFocus(i int) tea.Cmd {
@@ -380,6 +399,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.keySettings(msg)
 		case m.modal == modalTheme:
 			return m.keyTheme(msg)
+		case m.modal == modalPassword:
+			return m.keyPassword(msg)
+		case m.modal == modalKeyFile:
+			return m.keyKeyFile(msg)
 		}
 		return m.keyMain(msg)
 	}
@@ -396,6 +419,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.updateFormInput(msg)
 	case m.prompt.active:
 		m.prompt.in, cmd = m.prompt.in.Update(msg)
+	case m.modal == modalPassword || m.modal == modalKeyFile:
+		m.pwc.in[m.pwc.focus], cmd = m.pwc.in[m.pwc.focus].Update(msg)
 	case m.searching:
 		m.search, cmd = m.search.Update(msg)
 	}
@@ -484,6 +509,14 @@ func (m model) startUnlock() (tea.Model, tea.Cmd) {
 
 func (m model) keyMain(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
+	if m.delAsk != "" { // y or enter deletes, any other key cancels
+		if k == "y" || k == "enter" {
+			m.doDelete()
+		} else {
+			m.delAsk = ""
+		}
+		return m, nil
+	}
 	if m.searching {
 		switch k {
 		case "esc":
@@ -538,11 +571,15 @@ func (m model) keyMain(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		default:
 			m.goUp()
 		}
-	case "F", "r", "e", "n":
+	case "F", "r", "e", "n", "d", "delete", "m":
 		if m.blockedRO() {
 			return m, nil
 		}
 		switch k {
+		case "m":
+			m.openMove()
+		case "d", "delete":
+			m.askDelete()
 		case "F":
 			return m, m.openPrompt(false)
 		case "r":
@@ -568,21 +605,27 @@ func (m model) keyMain(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// Settings rows: 0 theme (opens the theme picker), 1 clipboard clear, 2 auto-lock.
+// Settings rows: see settingsRows. Enter opens the theme picker or the password
+// dialog, flips a toggle, or steps a number.
 func (m model) keySettings(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		m.modal = modalNone
 	case "enter", "space":
-		if m.setCur == 0 {
+		switch m.setCur {
+		case 0:
 			m.openTheme()
-		} else {
+		case 4:
+			return m, m.openPassword()
+		case 5:
+			return m, m.openKeyFile()
+		default:
 			m.settingsAdjust(0)
 		}
 	case "up", "k", "shift+tab":
-		m.setCur = (m.setCur + 3) % 4
+		m.setCur = (m.setCur + settingsRows - 1) % settingsRows
 	case "down", "j", "tab":
-		m.setCur = (m.setCur + 1) % 4
+		m.setCur = (m.setCur + 1) % settingsRows
 	case "left":
 		m.settingsAdjust(-1)
 	case "right":
@@ -604,6 +647,200 @@ func (m *model) settingsAdjust(d int) {
 		return
 	}
 	m.saveConfig()
+}
+
+// ---------- change master password: a dialog over the settings screen ----------
+
+func (m *model) openPassword() tea.Cmd {
+	if m.blockedRO() {
+		return nil
+	}
+	p := &credDlg{}
+	for i, ph := range []string{"new master password", "type it again"} {
+		p.in[i] = newInput(ph, true)
+		p.in[i].SetStyles(m.st.inputField)
+	}
+	m.pwc, m.modal = p, modalPassword
+	return p.in[0].Focus()
+}
+
+func (m *model) pwFocus(i int) tea.Cmd {
+	m.pwc.focus = i
+	m.pwc.in[1-i].Blur()
+	return m.pwc.in[i].Focus()
+}
+
+func (m *model) closeDlg() { m.modal, m.pwc = modalSettings, nil }
+
+func (m model) keyPassword(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.closeDlg()
+		return m, nil
+	case "tab", "shift+tab", "up", "down":
+		return m, m.pwFocus(1 - m.pwc.focus)
+	case "enter":
+		if m.pwc.focus == 0 {
+			return m, m.pwFocus(1)
+		}
+		return m.submitPassword()
+	}
+	var cmd tea.Cmd
+	p := m.pwc
+	p.in[p.focus], cmd = p.in[p.focus].Update(msg)
+	p.err = ""
+	return m, cmd
+}
+
+func (m model) submitPassword() (tea.Model, tea.Cmd) {
+	p := m.pwc
+	pw := p.in[0].Value()
+	if pw != p.in[1].Value() {
+		p.err = "Passwords don't match"
+		p.in[1].SetValue("")
+		return m, m.pwFocus(1)
+	}
+	if err := m.vault.ChangePassword(pw); err != nil {
+		p.err = err.Error()
+		return m, m.pwFocus(0)
+	}
+	m.closeDlg()
+	m.flash("✓ Master password changed", false)
+	return m, nil
+}
+
+// ---------- change key file: a path ("" = none), ^g writes a new one next to the database ----------
+
+func (m *model) openKeyFile() tea.Cmd {
+	if m.blockedRO() {
+		return nil
+	}
+	p := &credDlg{}
+	p.in[0] = newInput("none · path to a key file", false)
+	p.in[0].SetStyles(m.st.inputField)
+	if kf := m.vault.KeyFile(); kf != "" {
+		p.in[0].SetValue(tildify(kf))
+		p.in[0].CursorEnd()
+	}
+	m.pwc, m.modal = p, modalKeyFile
+	return p.in[0].Focus()
+}
+
+func (m model) keyKeyFile(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.closeDlg()
+		return m, nil
+	case "enter":
+		return m.submitKeyFile()
+	case "ctrl+g":
+		m.genKeyFile()
+		return m, nil
+	}
+	var cmd tea.Cmd
+	p := m.pwc
+	p.in[0], cmd = p.in[0].Update(msg)
+	p.err = ""
+	return m, cmd
+}
+
+// genKeyFile writes a new key file beside the database (<name>.keyx, -2, -3...) and fills the path in.
+func (m *model) genKeyFile() {
+	p := m.pwc
+	base := strings.TrimSuffix(m.vault.Path, filepath.Ext(m.vault.Path))
+	path := base + ".keyx"
+	for n := 2; ; n++ {
+		if _, err := os.Stat(path); err != nil {
+			break
+		}
+		path = fmt.Sprintf("%s-%d.keyx", base, n)
+	}
+	if err := GenerateKeyFile(path); err != nil {
+		p.err, p.note = err.Error(), ""
+		return
+	}
+	p.in[0].SetValue(tildify(path))
+	p.in[0].CursorEnd()
+	p.err, p.note = "", "New key file written · ⏎ to use it"
+}
+
+func (m model) submitKeyFile() (tea.Model, tea.Cmd) {
+	p := m.pwc
+	path := ""
+	if raw := strings.TrimSpace(p.in[0].Value()); raw != "" {
+		path = expandPath(raw)
+	}
+	if path == m.vault.KeyFile() {
+		m.closeDlg()
+		m.flash("No changes", false)
+		return m, nil
+	}
+	if err := m.vault.ChangeKeyFile(path); err != nil {
+		p.err, p.note = err.Error(), ""
+		return m, nil
+	}
+	m.keyfile = path // unlocking after a lock needs the new one
+	m.closeDlg()
+	if path == "" {
+		m.flash("✓ Key file removed", false)
+	} else {
+		m.flash("✓ Key file set: "+filepath.Base(path), false)
+	}
+	return m, nil
+}
+
+func (m model) viewKeyFile(c *canvas) {
+	s, p := m.st, m.pwc
+	cw := min(64, m.w-4)
+	iw, ch := cw-6, 13
+	x, y := (m.w-cw)/2, max((m.h-ch)/2, 0)
+	c.put(x, y, 20, s.modal.Width(cw).Height(ch).Render(""), "kf:box")
+	ix := x + 3
+	c.put(ix, y+1, 21, s.bigTitle.Render("Key file"), "")
+	in := p.in[0]
+	fitInput(&in, iw-3)
+	c.put(ix, y+3, 21, s.labelFocus.Render("Key file path")+"\n"+s.field.Width(iw).Render(in.View()), "kf:0")
+	c.put(ix, y+6, 21, s.muted.Render(ansi.Truncate("Leave empty for no key file", iw, "…")), "")
+	c.put(ix, y+7, 21, s.muted.Render(ansi.Truncate("Keep a copy: without the key file the database won't open", iw, "…")), "")
+	switch {
+	case p.err != "":
+		c.put(ix, y+9, 21, s.err.Render(ansi.Truncate(p.err, iw, "…")), "")
+	case p.note != "":
+		c.put(ix, y+9, 21, s.ok.Render(ansi.Truncate(p.note, iw, "…")), "")
+	}
+	ok := s.btn("Save ⏎")
+	gen := s.ghost("Generate", "^g")
+	c.put(ix, y+11, 22, ok, "kf:ok")
+	c.put(ix+lipgloss.Width(ok)+1, y+11, 22, gen, "kf:gen")
+	c.put(ix+lipgloss.Width(ok)+lipgloss.Width(gen)+2, y+11, 22, s.ghost("Cancel", "esc"), "kf:cancel")
+}
+
+func (m model) viewPassword(c *canvas) {
+	s, p := m.st, m.pwc
+	cw := min(56, m.w-4)
+	iw, ch := cw-6, 12
+	x, y := (m.w-cw)/2, max((m.h-ch)/2, 0)
+	c.put(x, y, 20, s.modal.Width(cw).Height(ch).Render(""), "pw:box")
+	ix := x + 3
+	c.put(ix, y+1, 21, s.bigTitle.Render("Change master password"), "")
+	for i, l := range []string{"New password", "Confirm"} {
+		lbl := s.label
+		if p.focus == i {
+			lbl = s.labelFocus
+		}
+		in := p.in[i]
+		fitInput(&in, iw-3)
+		c.put(ix, y+3+3*i, 21, lbl.Render(l)+"\n"+s.field.Width(iw).Render(in.View()), "pw:"+strconv.Itoa(i))
+	}
+	switch {
+	case p.err != "":
+		c.put(ix, y+9, 21, s.err.Render(ansi.Truncate(p.err, iw, "…")), "")
+	case m.vault.keyfile != "":
+		c.put(ix, y+9, 21, s.muted.Render(ansi.Truncate("The key file stays the same", iw, "…")), "")
+	}
+	ok := s.btn("Change ⏎")
+	c.put(ix, y+10, 22, ok, "pw:ok")
+	c.put(ix+lipgloss.Width(ok)+1, y+10, 22, s.ghost("Cancel", "esc"), "pw:cancel")
 }
 
 // ---------- theme picker: live preview, enter keeps it, esc restores the previous ----------
@@ -673,6 +910,14 @@ func (m model) onHit(h hitMsg) (tea.Model, tea.Cmd) {
 	if h.btn == tea.MouseWheelUp {
 		dir = -1
 	}
+	if m.delAsk != "" && !wheel { // the delete question: its button deletes, any other click cancels
+		if id == "del:yes" && h.btn == tea.MouseLeft {
+			m.doDelete()
+		} else {
+			m.delAsk = ""
+		}
+		return m, nil
+	}
 	if m.path == "" && m.br.open {
 		if name, arg, _ := strings.Cut(id, ":"); name == "br" {
 			return m.hitBrowser(arg, wheel, dir)
@@ -680,7 +925,7 @@ func (m model) onHit(h hitMsg) (tea.Model, tea.Cmd) {
 		return m, nil // modal: ignore clicks outside
 	}
 	// while editing (detail pane) or in settings/theme, clicks elsewhere are ignored
-	prefix := map[modal]string{modalSettings: "s:", modalTheme: "t:"}[m.modal]
+	prefix := map[modal]string{modalSettings: "s:", modalTheme: "t:", modalPassword: "pw:", modalKeyFile: "kf:"}[m.modal]
 	switch {
 	case m.form.active:
 		prefix = "f:"
@@ -769,11 +1014,15 @@ func (m model) onHit(h hitMsg) (tea.Model, tea.Cmd) {
 		return m, m.copyField(arg)
 	case "reveal":
 		m.reveal = !m.reveal
-	case "edit", "new", "folder", "rename", "totp":
+	case "edit", "new", "folder", "rename", "totp", "delete", "move":
 		if m.blockedRO() {
 			return m, nil
 		}
 		switch name {
+		case "move":
+			m.openMove()
+		case "delete":
+			m.askDelete()
 		case "edit", "totp":
 			if it, ok := m.selected(); ok {
 				focus := sTitle
@@ -807,6 +1056,12 @@ func (m model) onHit(h hitMsg) (tea.Model, tea.Cmd) {
 		case "round":
 			m.setCur = 1
 			m.settingsAdjust(0)
+		case "pw":
+			m.setCur = 4
+			return m, m.openPassword()
+		case "kf":
+			m.setCur = 5
+			return m, m.openKeyFile()
 		case "clear-", "clear+", "lock-", "lock+":
 			m.setCur = 2
 			if arg[0] == 'l' {
@@ -819,10 +1074,16 @@ func (m model) onHit(h hitMsg) (tea.Model, tea.Cmd) {
 			m.settingsAdjust(d)
 		default: // row:i selects; clicking the selected theme row opens the picker
 			if i, err := strconv.Atoi(strings.TrimPrefix(arg, "row:")); err == nil {
-				if i == 0 && m.setCur == 0 {
-					m.openTheme()
-				}
+				again := i == m.setCur
 				m.setCur = i
+				switch {
+				case again && i == 0:
+					m.openTheme()
+				case again && i == 4:
+					return m, m.openPassword()
+				case again && i == 5:
+					return m, m.openKeyFile()
+				}
 			}
 		}
 	case "t":
@@ -839,6 +1100,26 @@ func (m model) onHit(h hitMsg) (tea.Model, tea.Cmd) {
 					m.previewTheme(i)
 				}
 			}
+		}
+	case "pw":
+		switch arg {
+		case "ok":
+			return m.submitPassword()
+		case "cancel":
+			m.closeDlg()
+		case "0", "1":
+			return m, m.pwFocus(int(arg[0] - '0'))
+		}
+	case "kf":
+		switch arg {
+		case "ok":
+			return m.submitKeyFile()
+		case "gen":
+			m.genKeyFile()
+		case "cancel":
+			m.closeDlg()
+		case "0":
+			return m, m.pwc.in[0].Focus()
 		}
 	case "p":
 		switch arg {
@@ -906,6 +1187,9 @@ func (m *model) copyField(k string) tea.Cmd {
 		return nil
 	}
 	var label, val string
+	if key, ok := strings.CutPrefix(k, "attr:"); ok {
+		k, label, val = "", key, it.Get(key)
+	}
 	switch k {
 	case "c", "pass":
 		label, val = "Password", it.Get("Password")
@@ -953,8 +1237,8 @@ func (m *model) lock(reason string) tea.Cmd {
 	if m.clip != "" {
 		cmd = m.clearClip()
 	}
-	m.vault, m.rows, m.modal, m.detail, m.reveal = nil, nil, modalNone, false, false
-	m.form, m.prompt = &form{}, prompt{}
+	m.vault, m.rows, m.modal, m.detail, m.reveal, m.delAsk = nil, nil, modalNone, false, false, ""
+	m.form, m.prompt, m.pwc = &form{}, prompt{}, nil
 	m.search.SetValue("")
 	m.searching = false
 	m.unlockErr = reason
@@ -1030,13 +1314,18 @@ func (m model) View() tea.View {
 	} else if m.vault == nil {
 		m.viewUnlock(c)
 	} else {
-		if m.modal == modalSettings || m.modal == modalTheme && m.themeBack == modalSettings {
+		if m.modal == modalSettings || m.modal == modalPassword || m.modal == modalKeyFile || m.modal == modalTheme && m.themeBack == modalSettings {
 			m.viewSettings(c) // its own screen, not a popup
 		} else {
 			m.viewMain(c)
 		}
-		if m.modal == modalTheme {
+		switch m.modal {
+		case modalTheme:
 			m.viewTheme(c)
+		case modalPassword:
+			m.viewPassword(c)
+		case modalKeyFile:
+			m.viewKeyFile(c)
 		}
 	}
 	comp := lipgloss.NewCompositor(c.ls...)
@@ -1480,6 +1769,13 @@ func (m model) viewDetail(c *canvas, x, y, w, h int) {
 	if tags := it.E.Tags; tags != "" {
 		field("Tags", s.accent2.Render(tags))
 	}
+	for _, a := range it.Attrs() {
+		val := s.value.Render(strings.Join(strings.Fields(a.Value), " ")) // one line
+		if a.Protected && !m.reveal {
+			val = s.muted.Render("••••••••")
+		}
+		field(a.Key, val, [3]string{"", "copy", "copy:attr:" + a.Key})
+	}
 
 	// notes fill remaining space above the action row
 	if notes := strings.TrimSpace(it.Get("Notes")); notes != "" && bottom-cy > 1 {
@@ -1492,17 +1788,19 @@ func (m model) viewDetail(c *canvas, x, y, w, h int) {
 		}
 		c.put(ix, cy, 2, s.value.Render(strings.Join(wrapped, "\n")), "")
 	}
+	if m.delAsk != "" {
+		m.viewDelAsk(c, ix, bottom, iw)
+		return
+	}
 	used := 0 // width taken by the buttons, so the date never overlaps them
 	if !m.vault.ReadOnly {
-		edit := s.keyChip("e", "Edit")
-		c.put(ix, bottom, 3, edit, "edit")
 		label := "Set up TOTP"
 		if _, has, _ := it.OTPSettings(); has {
 			label = "TOTP settings"
 		}
-		totp := s.chip.Render(label)
-		c.put(ix+lipgloss.Width(edit)+2, bottom, 3, totp, "totp")
-		used = lipgloss.Width(edit) + 2 + lipgloss.Width(totp)
+		used = m.actions(c, ix, bottom, iw, [2]string{s.keyChip("e", "Edit"), "edit"},
+			[2]string{s.keyChip("m", moveLabel(it.Trashed)), "move"}, [2]string{s.keyChip("d", "Delete"), "delete"},
+			[2]string{s.chip.Render(label), "totp"})
 	}
 	if t := it.E.Times.LastModificationTime; t != nil {
 		mod := s.muted.Render("Modified " + t.Time.Local().Format("2 Jan 2006 15:04"))
@@ -1521,12 +1819,61 @@ func (m model) viewFolderDetail(c *canvas, ix, y, iw, h int, r row) {
 	if notes := strings.TrimSpace(f.G.Notes); notes != "" {
 		c.put(ix, y+6, 2, s.muted.Render(ansi.Truncate(strings.ReplaceAll(notes, "\n", " "), iw, "…")), "")
 	}
-	bottom := y + h - 2
-	open := s.keyChip("⏎", "Open")
-	c.put(ix, bottom, 3, open, "open")
-	if r.kind == rowFolder && !m.vault.ReadOnly {
-		c.put(ix+lipgloss.Width(open)+1, bottom, 3, s.keyChip("r", "Rename"), "rename")
+	isBin := r.kind == rowFolder && m.vault.IsBin(f.G)
+	if f.Trashed && r.kind == rowFolder {
+		note := "In the recycle bin · deleting here is permanent"
+		if isBin {
+			note = "Deleted items wait here · delete them here to remove them for good"
+		}
+		c.put(ix, y+5, 2, s.muted.Render(ansi.Truncate(note, iw, "…")), "")
 	}
+	bottom := y + h - 2
+	if m.delAsk != "" {
+		m.viewDelAsk(c, ix, bottom, iw)
+		return
+	}
+	acts := [][2]string{{s.keyChip("⏎", "Open"), "open"}}
+	if r.kind == rowFolder && !m.vault.ReadOnly {
+		acts = append(acts, [2]string{s.keyChip("r", "Rename"), "rename"})
+		if !isBin { // the bin stays put
+			acts = append(acts, [2]string{s.keyChip("m", moveLabel(f.Trashed)), "move"}, [2]string{s.keyChip("d", "Delete"), "delete"})
+		}
+	}
+	m.actions(c, ix, bottom, iw, acts...)
+}
+
+// moveLabel: moving something out of the recycle bin is restoring it.
+func moveLabel(trashed bool) string {
+	if trashed {
+		return "Restore"
+	}
+	return "Move"
+}
+
+// actions lays out [rendered, id] buttons left to right while they fit; returns the width used.
+func (m model) actions(c *canvas, x, y, w int, btns ...[2]string) int {
+	used := 0
+	for _, b := range btns {
+		bw := lipgloss.Width(b[0])
+		if used > 0 && used+2+bw > w {
+			break
+		}
+		if used > 0 {
+			used += 2
+		}
+		c.put(x+used, y, 3, b[0], b[1])
+		used += bw
+	}
+	return used
+}
+
+// viewDelAsk replaces the pane's action row with the delete question.
+func (m model) viewDelAsk(c *canvas, x, y, w int) {
+	s := m.st
+	c.put(x, y-1, 2, s.err.Render(ansi.Truncate(m.delAsk, w, "…")), "")
+	del := s.btn("Delete ⏎")
+	c.put(x, y, 3, del, "del:yes")
+	c.put(x+lipgloss.Width(del)+1, y, 3, s.ghost("Cancel", "esc"), "del:no")
 }
 
 func (m model) viewFooter(c *canvas) {
@@ -1545,8 +1892,14 @@ func (m model) viewFooter(c *canvas) {
 	}
 	hints := "↑↓ move  ⏎ open  esc back  / search  q quit" // actions are buttons in the header / detail pane
 	switch {
+	case m.delAsk != "":
+		hints = "y ⏎ delete  any other key cancels"
 	case m.modal == modalSettings:
 		hints = "↑↓ move  ←→ adjust  ⏎ change  esc back"
+	case m.modal == modalPassword:
+		hints = "tab next  ⏎ change  esc cancel"
+	case m.modal == modalKeyFile:
+		hints = "⏎ save  ^g generate  esc cancel"
 	case m.form.active && m.form.picking:
 		hints = "↑↓ move  ⏎ choose  esc back"
 	case m.form.active && m.form.confirm != "":
@@ -1557,6 +1910,10 @@ func (m model) viewFooter(c *canvas) {
 		hints = "tab next  space browse  ⏎ save  esc cancel"
 	case m.form.active && m.form.focus == sNotes: // ⏎ is a newline here
 		hints = "tab next  ^s save  esc cancel"
+	case m.form.active && m.form.focus == sAddAttr:
+		hints = "⏎ add attribute  tab next  ^s save  esc cancel"
+	case m.form.active && m.form.focus >= sAttr0:
+		hints = "tab next  ^p protect  ^d remove  ^r reveal  ⏎ save  esc cancel"
 	case m.form.active:
 		hints = "tab next  ←→ change  ⏎ save  esc cancel"
 	case m.prompt.active:
@@ -1654,6 +2011,18 @@ func (m model) viewSettings(c *canvas) {
 	stepper(2, "Clear clipboard after", fmt.Sprintf("%ds", m.cfg.ClearSeconds), "clear")
 	stepper(3, "Lock when idle for", fmt.Sprintf("%dm", m.cfg.LockMinutes), "lock")
 	section("Database")
+	items = append(items, item{4, false, func(y int) {
+		rowLabel(y, 4, "Master password")
+		right(y, [2]string{s.keyChip("⏎", "Change"), "s:pw"})
+	}})
+	items = append(items, item{5, false, func(y int) {
+		rowLabel(y, 5, "Key file")
+		kf := s.muted.Render("none")
+		if k := m.vault.KeyFile(); k != "" {
+			kf = s.value.Render(ansi.Truncate(filepath.Base(k), max(cw-lw-14, 4), "…"))
+		}
+		right(y, [2]string{kf, "s:kf"}, [2]string{s.keyChip("⏎", "Change"), "s:kf"})
+	}})
 	info("File", tildify(m.vault.Path))
 	info("Mode", map[bool]string{true: "Read-only", false: "Read & write"}[m.vault.ReadOnly])
 	info("Format", m.vault.Info())

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -372,5 +373,256 @@ func TestOTPSettingsRoundTrip(t *testing.T) {
 	after, _ := custom.Code(time.Now())
 	if got := strings.TrimSpace(string(out)); err != nil || got != before.Code && got != after.Code {
 		t.Fatalf("keepassxc-cli %q (%v), kp %q/%q", out, err, before.Code, after.Code)
+	}
+}
+
+// Delete goes to the recycle bin (created on demand, hidden from Find), a second
+// delete there is permanent and recorded in DeletedObjects; KeePassXC-style.
+// The bin is always on and can't be deleted or moved.
+func TestDeleteAndBin(t *testing.T) {
+	p := newDB(t, true, entry("Title", "GitHub"), entry("Title", "Mail"))
+	v, _ := Open(p, "pw", "")
+	if !v.db.Content.Meta.RecycleBinEnabled.Bool {
+		t.Fatal("Open did not turn the bin on") // the fixture has it off
+	}
+	it, _ := v.Find("GitHub")
+	if err := v.DeleteEntry(it); err != nil {
+		t.Fatal(err)
+	}
+	v2, _ := Open(p, "pw", "")
+	if !v2.db.Content.Meta.RecycleBinEnabled.Bool {
+		t.Fatal("bin setting not saved")
+	}
+	if _, err := v2.Find("GitHub"); err == nil {
+		t.Fatal("trashed entry still found")
+	}
+	bin, ok := v2.Folder("Recycle Bin")
+	if !ok || !bin.Trashed || !v2.IsBin(bin.G) || len(bin.G.Entries) != 1 {
+		t.Fatalf("bin %+v ok=%v", bin, ok)
+	}
+
+	// a folder with its entry goes to the bin as a whole
+	work, _ := v2.Folder("Work")
+	if err := v2.DeleteFolder(work); err != nil {
+		t.Fatal(err)
+	}
+	if f, ok := v2.Folder("Recycle Bin/Work"); !ok || !f.Trashed || len(f.G.Entries) != 1 {
+		t.Fatalf("Work not in bin: %v", ok)
+	}
+	for _, it := range v2.Items {
+		if !it.Trashed {
+			t.Fatalf("%s not trashed", it.Path())
+		}
+	}
+
+	// deleting inside the bin is permanent
+	var trashed Item
+	for _, it := range v2.Items {
+		if it.Group == "Recycle Bin" {
+			trashed = it
+		}
+	}
+	if err := v2.DeleteEntry(trashed); err != nil {
+		t.Fatal(err)
+	}
+	inBin, _ := v2.Folder("Recycle Bin/Work")
+	if err := v2.DeleteFolder(inBin); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(v2.db.Content.Root.DeletedObjects); n != 3 { // GitHub, Work, Mail
+		t.Fatalf("%d deleted objects", n)
+	}
+
+	// the bin itself stays
+	bin, _ = v2.Folder("Recycle Bin")
+	root, _ := v2.Folder("")
+	if v2.DeleteFolder(bin) == nil || v2.MoveFolder(bin, root.G) == nil {
+		t.Fatal("the bin was deleted or moved")
+	}
+	if v2.DeleteFolder(root) == nil {
+		t.Fatal("root deleted")
+	}
+	if _, ok := v2.Folder("Recycle Bin"); !ok {
+		t.Fatal("bin gone")
+	}
+
+	// a file where the bin sits inside a folder (KeePassXC allows that): the folder can't be deleted
+	v2.AddFolder(root.G, "Box")
+	box, _ := v2.Folder("Box")
+	bin, _ = v2.Folder("Recycle Bin")
+	g := v2.takeGroup(bin.G) // shifts Box: look it up again
+	boxG := findGroup(&v2.db.Content.Root.Groups[0], func(x *kp.Group) bool { return x.Name == "Box" })
+	boxG.Groups = append(boxG.Groups, g)
+	v2.reindex()
+	box, _ = v2.Folder("Box")
+	if err := v2.DeleteFolder(box); err == nil || !strings.Contains(err.Error(), "contains the recycle bin") {
+		t.Fatalf("deleted a folder holding the bin: %v", err)
+	}
+}
+
+func TestCreateEnablesBin(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "n.kdbx")
+	if err := Create(p, "pw"); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := Open(p, "pw", ""); err != nil || !v.db.Content.Meta.RecycleBinEnabled.Bool {
+		t.Fatalf("bin off on a new database: %v", err)
+	}
+}
+
+func TestAttrs(t *testing.T) {
+	p := newDB(t, false, entry("Title", "Bank", "PIN", "1234", "otp", "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP"))
+	v, _ := Open(p, "pw", "")
+	it, _ := v.Find("Bank")
+	if a := it.Attrs(); len(a) != 1 || a[0] != (Attr{"PIN", "1234", false}) {
+		t.Fatalf("attrs %+v", a)
+	}
+	// nil Attrs leaves them alone
+	if err := v.Update(it, Fields{Title: "Bank", OTP: it.Get("otp")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	it, _ = v.Find("Bank")
+	if it.Get("PIN") != "1234" {
+		t.Fatal("nil Attrs dropped PIN")
+	}
+	f := it.Fields()
+	f.Attrs = []Attr{{"Account", "42", false}, {"PIN", "9999", true}}
+	if err := v.Update(it, f, nil); err != nil {
+		t.Fatal(err)
+	}
+	v2, _ := Open(p, "pw", "")
+	it, _ = v2.Find("Bank")
+	if a := it.Attrs(); !slices.Equal(a, []Attr{{"PIN", "9999", true}, {"Account", "42", false}}) || it.Get("otp") == "" {
+		t.Fatalf("attrs %+v otp %q", a, it.Get("otp"))
+	}
+	f = it.Fields()
+	f.Attrs = []Attr{}
+	v2.Update(it, f, nil)
+	it, _ = v2.Find("Bank")
+	if len(it.Attrs()) != 0 {
+		t.Fatal("empty Attrs kept attributes")
+	}
+	for _, bad := range [][]Attr{{{"", "x", false}}, {{"Password", "x", false}}, {{"A", "1", false}, {"A", "2", false}}} {
+		if err := v2.Update(it, Fields{Title: "Bank", Attrs: bad}, nil); err == nil {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
+}
+
+func TestChangePassword(t *testing.T) {
+	p := newDB(t, true, entry("Title", "GitHub"))
+	v, _ := Open(p, "pw", "")
+	if err := v.ChangePassword(""); err == nil {
+		t.Fatal("empty password accepted without a key file")
+	}
+	if err := v.ChangePassword("new"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(p, "pw", ""); err == nil {
+		t.Fatal("old password still opens it")
+	}
+	v2, err := Open(p, "new", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a failed save keeps the old password in effect
+	creds := v2.db.Credentials
+	os.WriteFile(p, []byte("changed elsewhere"), 0o600)
+	if err := v2.ChangePassword("other"); !errors.Is(err, ErrChanged) {
+		t.Fatalf("expected ErrChanged, got %v", err)
+	}
+	if v2.db.Credentials != creds {
+		t.Fatal("failed save left the new password in effect")
+	}
+}
+
+// A folder moves with its contents, out of the bin too; never into itself or onto a same-named folder.
+func TestMoveFolder(t *testing.T) {
+	p := newDB(t, false, entry("Title", "GitHub"))
+	v, _ := Open(p, "pw", "")
+	root, _ := v.Folder("")
+	work, _ := v.Folder("Work")
+	v.AddFolder(work.G, "Dev")
+	v.AddFolder(root.G, "Archive") // a later sibling of Work: its pointer shifts when Work is taken out
+	work, _ = v.Folder("Work")
+	if err := v.DeleteFolder(work); err != nil {
+		t.Fatal(err)
+	}
+	trashed, _ := v.Folder("Recycle Bin/Work")
+	archive, _ := v.Folder("Archive")
+	if err := v.MoveFolder(trashed, archive.G); err != nil {
+		t.Fatal(err)
+	}
+	v2, _ := Open(p, "pw", "")
+	it, err := v2.Find("Archive/Work/GitHub")
+	if err != nil || it.Trashed {
+		t.Fatalf("not restored: %v", err)
+	}
+	if _, ok := v2.Folder("Archive/Work/Dev"); !ok {
+		t.Fatal("subfolder lost")
+	}
+	w, _ := v2.Folder("Archive/Work")
+	dev, _ := v2.Folder("Archive/Work/Dev")
+	if v2.MoveFolder(w, dev.G) == nil || v2.MoveFolder(w, w.G) == nil {
+		t.Fatal("moved into itself")
+	}
+	root, _ = v2.Folder("")
+	v2.AddFolder(root.G, "Work")
+	if err := v2.MoveFolder(w, root.G); err == nil {
+		t.Fatal("moved onto a same-named folder")
+	}
+	if v2.MoveFolder(root, dev.G) == nil {
+		t.Fatal("moved the root")
+	}
+}
+
+// Key file: generated in KeePassXC's format, added, swapped, removed; the password is kept throughout.
+func TestKeyFile(t *testing.T) {
+	p := newDB(t, true, entry("Title", "GitHub"))
+	dir := t.TempDir()
+	k1, k2 := filepath.Join(dir, "a.keyx"), filepath.Join(dir, "b.keyx")
+	if err := GenerateKeyFile(k1); err != nil {
+		t.Fatal(err)
+	}
+	if GenerateKeyFile(k1) == nil {
+		t.Fatal("overwrote a key file")
+	}
+	GenerateKeyFile(k2)
+	v, _ := Open(p, "pw", "")
+	if err := v.ChangeKeyFile(k1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(p, "pw", ""); err == nil {
+		t.Fatal("opens without the key file")
+	}
+	v, err := Open(p, "pw", k1)
+	if err != nil {
+		t.Fatal("pw + key file:", err)
+	}
+	if err := v.ChangeKeyFile(k2); err != nil || v.KeyFile() != k2 {
+		t.Fatal(err)
+	}
+	if _, err := Open(p, "pw", k1); err == nil {
+		t.Fatal("old key file still opens it")
+	}
+	// key file only: drop the password, then the key file can't go
+	if err := v.ChangePassword(""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(p, "", k2); err != nil {
+		t.Fatal("key file only:", err)
+	}
+	if v.ChangeKeyFile("") == nil {
+		t.Fatal("removed the last part of the key")
+	}
+	v.ChangePassword("pw2")
+	if err := v.ChangeKeyFile(""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(p, "pw2", ""); err != nil {
+		t.Fatal("password only:", err)
+	}
+	if v.ChangeKeyFile(filepath.Join(dir, "missing")) == nil {
+		t.Fatal("missing key file accepted")
 	}
 }

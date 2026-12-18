@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -212,4 +213,274 @@ func reload2(t *testing.T, p, title string) error {
 	}
 	_, err = v.Find(title)
 	return err
+}
+
+// d asks in the pane; y moves to the recycle bin, a delete inside the bin is
+// permanent; any other key or click cancels.
+func TestDeleteFlow(t *testing.T) {
+	p := newDB(t, false, entry("Title", "GitHub"), entry("Title", "Mail"))
+	v, _ := Open(p, "pw", "")
+	m := newModel(p, "")
+	m.w, m.h, m.vault = 110, 30, v
+	m.openFolder("Work", "Work/GitHub")
+	key := func(s string) {
+		t.Helper()
+		k := tea.KeyPressMsg{Code: rune(s[0]), Text: s}
+		if s == "enter" {
+			k = tea.KeyPressMsg{Code: tea.KeyEnter}
+		}
+		mm, _ := m.Update(k)
+		m = mm.(model)
+	}
+	key("d")
+	if m.delAsk != `Move "GitHub" to the recycle bin?` {
+		t.Fatalf("ask %q", m.delAsk)
+	}
+	_ = m.View()
+	key("x") // cancels
+	if m.delAsk != "" || reload2(t, p, "GitHub") != nil {
+		t.Fatal("cancel deleted or kept asking")
+	}
+	key("d")
+	key("y")
+	if reload2(t, p, "GitHub") == nil {
+		t.Fatal("GitHub still findable")
+	}
+	if sel, _ := m.selected(); sel.Title() != "Mail" {
+		t.Fatalf("selection after delete: %q", sel.Title())
+	}
+
+	// in the bin: permanent, by mouse
+	m.openFolder("Recycle Bin", "Recycle Bin/GitHub")
+	mm, _ := m.Update(hitMsg{"delete", tea.MouseLeft})
+	m = mm.(model)
+	if m.delAsk != `Delete "GitHub" permanently?` {
+		t.Fatalf("ask %q", m.delAsk)
+	}
+	mm, _ = m.Update(hitMsg{"del:yes", tea.MouseLeft})
+	m = mm.(model)
+	if f, _ := m.vault.Folder("Recycle Bin"); len(f.G.Entries) != 0 {
+		t.Fatal("not deleted from the bin")
+	}
+
+	// a folder, with its contents
+	m.openFolder("", "Work")
+	key("d")
+	if m.delAsk != `Move "Work" and its 1 entry to the recycle bin?` {
+		t.Fatalf("ask %q", m.delAsk)
+	}
+	key("enter")
+	if _, ok := m.vault.Folder("Recycle Bin/Work"); !ok {
+		t.Fatal("Work not in the bin")
+	}
+
+	// search leaves the bin out
+	m.search.SetValue("mail")
+	m.refilter()
+	if len(m.rows) != 0 {
+		t.Fatalf("search found trashed entries: %d", len(m.rows))
+	}
+
+	// the bin itself: d and m refuse instead of asking
+	m.openFolder("", "Recycle Bin")
+	key("d")
+	if m.delAsk != "" || !m.toastErr {
+		t.Fatalf("asked to delete the bin: %q", m.delAsk)
+	}
+	key("m")
+	if m.form.active {
+		t.Fatal("picker opened to move the bin")
+	}
+}
+
+// Custom attributes: loaded into the editor, added, protected, removed, saved.
+func TestAttrEditor(t *testing.T) {
+	p := newDB(t, false, entry("Title", "Bank", "PIN", "1234", "Memo", "line1\nline2"))
+	v, _ := Open(p, "pw", "")
+	m := newModel(p, "")
+	m.w, m.h, m.vault = 110, 40, v
+	m.openFolder("Work", "Work/Bank")
+	key := func(k tea.KeyPressMsg) { mm, _ := m.Update(k); m = mm.(model) }
+	typ := func(s string) {
+		for _, r := range s {
+			key(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+	}
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	key(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	if len(m.form.attrs) != 2 || m.form.attrs[0].name.Value() != "PIN" {
+		t.Fatalf("attrs %d", len(m.form.attrs))
+	}
+	_ = m.View()
+	m.formFocus(sAddAttr)
+	key(enter) // adds a row, focuses its name
+	if len(m.form.attrs) != 3 || m.form.focus != sAttr0+4 {
+		t.Fatalf("add: %d rows, focus %d", len(m.form.attrs), m.form.focus)
+	}
+	typ("Account")
+	key(tea.KeyPressMsg{Code: tea.KeyTab})
+	typ("42")
+	key(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl}) // protect
+	m.formFocus(sAttr0)                               // PIN
+	key(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}) // remove
+	_ = m.View()
+	key(enter)
+	if m.form.confirm != "Save changes to Attributes?" {
+		t.Fatalf("confirm %q err %q", m.form.confirm, m.form.err)
+	}
+	key(enter)
+	v2, _ := Open(p, "pw", "")
+	it, _ := v2.Find("Bank")
+	want := []Attr{{"Memo", "line1\nline2", false}, {"Account", "42", true}}
+	if got := it.Attrs(); len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("attrs %+v", got)
+	}
+
+	// a duplicate name is refused before asking
+	sel, _ := m.selected()
+	m.openForm(false, sel, sTitle)
+	m.form.attrs[1].name.SetValue("Memo")
+	key(enter)
+	if m.form.confirm != "" || !strings.Contains(m.form.err, "twice") {
+		t.Fatalf("confirm %q err %q", m.form.confirm, m.form.err)
+	}
+}
+
+// Settings: change the master password (mismatch refused).
+func TestSettingsPassword(t *testing.T) {
+	p := newDB(t, true, entry("Title", "GitHub"))
+	v, _ := Open(p, "pw", "")
+	m := newModel(p, "")
+	m.w, m.h, m.vault = 110, 40, v
+	m.refilter()
+	key := func(k tea.KeyPressMsg) { mm, _ := m.Update(k); m = mm.(model) }
+	typ := func(s string) {
+		for _, r := range s {
+			key(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+	}
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	key(tea.KeyPressMsg{Code: 's', Text: "s"})
+	for range 4 {
+		key(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+	key(enter)
+	if m.modal != modalPassword {
+		t.Fatalf("modal %v", m.modal)
+	}
+	_ = m.View()
+	typ("new")
+	key(enter)
+	typ("nwe")
+	key(enter)
+	if m.pwc == nil || m.pwc.err != "Passwords don't match" {
+		t.Fatal("mismatch accepted")
+	}
+	typ("new")
+	key(enter)
+	if m.modal != modalSettings {
+		t.Fatalf("dialog still open: %+v", m.pwc)
+	}
+	if _, err := Open(p, "new", ""); err != nil {
+		t.Fatal("new password doesn't open it:", err)
+	}
+}
+
+// m opens the folder picker; choosing moves the entry or folder and follows it.
+// Out of the recycle bin the button says Restore.
+func TestMoveAndRestore(t *testing.T) {
+	p := newDB(t, false, entry("Title", "GitHub"))
+	v, _ := Open(p, "pw", "")
+	root, _ := v.Folder("")
+	v.AddFolder(root.G, "Personal")
+	m := newModel(p, "")
+	m.w, m.h, m.vault = 110, 30, v
+	key := func(k tea.KeyPressMsg) { mm, _ := m.Update(k); m = mm.(model) }
+	pick := func(path string) {
+		t.Helper()
+		for i, f := range m.vault.Folders {
+			if f.Path == path {
+				mm, _ := m.Update(hitMsg{"f:pk:" + strconv.Itoa(i), tea.MouseLeft}) // select
+				m = mm.(model)
+				mm, _ = m.Update(hitMsg{"f:pk:" + strconv.Itoa(i), tea.MouseLeft}) // choose
+				m = mm.(model)
+				return
+			}
+		}
+		t.Fatalf("no folder %q", path)
+	}
+
+	// entry: Work -> Personal
+	m.openFolder("Work", "Work/GitHub")
+	key(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	if !m.form.picking || !m.form.moving {
+		t.Fatal("picker not open")
+	}
+	_ = m.View()
+	key(tea.KeyPressMsg{Code: tea.KeyEscape}) // cancel: back to the list
+	if m.form.active {
+		t.Fatal("esc left the picker open")
+	}
+	key(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	pick("Personal")
+	if sel, _ := m.selected(); m.form.active || sel.Path() != "Personal/GitHub" {
+		t.Fatalf("after move: picker %v, selected %q", m.form.active, sel.Path())
+	}
+
+	// folder: delete Personal, then restore it from the bin by mouse
+	m.openFolder("", "Personal")
+	key(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	key(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	m.openFolder("Recycle Bin", "Recycle Bin/Personal")
+	mm, _ := m.Update(hitMsg{"move", tea.MouseLeft})
+	m = mm.(model)
+	pick("")
+	if _, err := m.vault.Find("Personal/GitHub"); err != nil || m.folder != "" {
+		t.Fatalf("not restored: %v (folder %q)", err, m.folder)
+	}
+	if reload2(t, p, "Personal/GitHub") != nil {
+		t.Fatal("restore not saved")
+	}
+}
+
+// Settings → Key file: ^g writes one beside the database, ⏎ uses it; empty removes it.
+func TestKeyFileDialog(t *testing.T) {
+	p := newDB(t, true, entry("Title", "GitHub"))
+	v, _ := Open(p, "pw", "")
+	m := newModel(p, "")
+	m.w, m.h, m.vault = 110, 40, v
+	m.refilter()
+	key := func(k tea.KeyPressMsg) { mm, _ := m.Update(k); m = mm.(model) }
+	m.modal, m.setCur = modalSettings, 5
+	key(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.modal != modalKeyFile {
+		t.Fatalf("modal %v", m.modal)
+	}
+	key(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
+	kf := strings.TrimSuffix(p, ".kdbx") + ".keyx"
+	if m.pwc.err != "" || expandPath(m.pwc.in[0].Value()) != kf {
+		t.Fatalf("generate: err %q path %q", m.pwc.err, m.pwc.in[0].Value())
+	}
+	_ = m.View()
+	key(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.modal != modalSettings || m.keyfile != kf {
+		t.Fatalf("modal %v keyfile %q err %v", m.modal, m.keyfile, m.pwc)
+	}
+	if _, err := Open(p, "pw", kf); err != nil {
+		t.Fatal("pw + new key file:", err)
+	}
+	// generating again doesn't overwrite: a -2 file
+	m.openKeyFile()
+	key(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
+	if !strings.HasSuffix(m.pwc.in[0].Value(), "-2.keyx") {
+		t.Fatalf("second key file %q", m.pwc.in[0].Value())
+	}
+	m.pwc.in[0].SetValue("")
+	key(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.modal != modalSettings || m.keyfile != "" {
+		t.Fatalf("remove: modal %v keyfile %q", m.modal, m.keyfile)
+	}
+	if _, err := Open(p, "pw", ""); err != nil {
+		t.Fatal("password only:", err)
+	}
 }
