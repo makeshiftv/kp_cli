@@ -2,7 +2,7 @@ VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 # config lives in this checkout's .kp, baked in at build time so `make install` builds use it from anywhere
 LDFLAGS := -s -w -X main.version=$(VERSION) -X 'main.configHome=$(CURDIR)/.kp'
 
-.PHONY: build run test install clean dist release
+.PHONY: build run test install clean dist release screenshots
 
 build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o kp .
@@ -33,3 +33,12 @@ release: test
 	@git describe --tags --exact-match >/dev/null 2>&1 && git diff --quiet HEAD || { echo "release: commit and tag HEAD first"; exit 1; }
 	$(MAKE) dist
 	gh release create $(VERSION) dist/* --generate-notes
+
+# README images in docs/img from docs/tapes (needs vhs: brew install vhs). Uses a fake vault
+# (password: demo) and its own config in .demo/, so your real vault and settings are never touched.
+TAPES := demo main search edit themes
+screenshots:
+	rm -rf .demo && mkdir -p .demo docs/img
+	KP_DEMO=$(CURDIR)/.demo/demo.kdbx go test -run TestDemoVault -count=1 .
+	go build -o .demo/kp -ldflags "-X main.version=$(VERSION) -X 'main.configHome=$(CURDIR)/.demo/.kp'" .
+	for t in $(TAPES); do vhs docs/tapes/$$t.tape || exit 1; done

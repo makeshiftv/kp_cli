@@ -2,6 +2,8 @@
 
 A KeePassXC-compatible password vault for the terminal. Built with Go and Bubble Tea v2.
 
+![kp: unlock, browse folders, reveal a password, fuzzy search](docs/img/demo.gif)
+
 ## Install
 
 Download a binary for your platform from [Releases](https://github.com/makeshiftv/kp_cli/releases), rename it to `kp` and put it on your `PATH` (on macOS/Linux: `chmod +x kp`). The macOS binaries are unsigned, so Gatekeeper blocks them on first run: `xattr -d com.apple.quarantine kp`, or right-click the file and choose Open.
@@ -27,6 +29,20 @@ kp show vault.kdbx Work/GitHub -a UserName
 kp clip vault.kdbx GitHub -t              # copy TOTP, clears after 15s
 kp generate -l 24
 ```
+
+## Screenshots
+
+| Browse folders, TOTP codes | Fuzzy search across all folders |
+|---|---|
+| ![Entry detail with TOTP](docs/img/main.png) | ![Fuzzy search](docs/img/search.png) |
+| **Edit in the pane** | **Password generator (`^g`)** |
+| ![Editing an entry](docs/img/edit.png) | ![Password generator](docs/img/generate.png) |
+
+Themes (`T` previews live):
+
+![Theme picker](docs/img/themes.gif)
+
+Every image comes from a fake vault. Regenerate them with `make screenshots` (needs [vhs](https://github.com/charmbracelet/vhs)).
 
 ## TUI
 

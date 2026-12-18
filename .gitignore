@@ -3,3 +3,4 @@ kp
 *.bak
 /*.kdbx
 dist/
+.demo/

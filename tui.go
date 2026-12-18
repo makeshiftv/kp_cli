@@ -1252,7 +1252,6 @@ func (m model) viewMain(c *canvas) {
 	if m.vault.ReadOnly {
 		left += "  " + s.badge.Render(" READ-ONLY ")
 	}
-	left += s.muted.Render("  " + plural(len(m.vault.Items), "entry", "entries"))
 	c.put(1, 0, 1, ansi.Truncate(left, max(x-2, 4), "…"), "")
 
 	top, bh := 2, m.bodyH()
