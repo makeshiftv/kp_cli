@@ -1,4 +1,4 @@
-# kp
+<h1><img src="docs/img/logo.svg" alt="kp" height="56"></h1>
 
 A KeePassXC-compatible password vault for the terminal. Built with Go and Bubble Tea v2.
 

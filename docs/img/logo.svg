@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 245 150" width="122" height="75">
+  <title>kp</title>
+  <!-- the app's top-bar badge in Nord: Accent #88C0D0, Bg #2E3440. Letters are strokes, no font needed -->
+  <rect width="245" height="150" rx="28" fill="#88C0D0"/>
+  <g fill="none" stroke="#2E3440" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M62 25V105M100 55L66 85M80 72L102 105"/>
+    <path d="M133 55V128"/>
+    <circle cx="158" cy="80" r="25"/>
+  </g>
+</svg>

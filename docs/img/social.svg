@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <!-- GitHub social preview (Settings > General > Social preview). social.png is this file rendered at 1280x640 (AppKit NSImage; qlmanage mis-scales it) -->
+  <rect width="1280" height="640" fill="#2E3440"/>
+  <g transform="translate(150 215) scale(1.4)">
+    <rect width="245" height="150" rx="28" fill="#88C0D0"/>
+    <g fill="none" stroke="#2E3440" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M62 25V105M100 55L66 85M80 72L102 105"/>
+      <path d="M133 55V128"/>
+      <circle cx="158" cy="80" r="25"/>
+    </g>
+  </g>
+  <g font-family="Menlo, Monaco, monospace">
+    <text x="560" y="300" font-size="44" font-weight="bold" fill="#C0C8D6">KeePass vault</text>
+    <text x="560" y="360" font-size="44" font-weight="bold" fill="#C0C8D6">in your terminal</text>
+    <text x="560" y="430" font-size="26" fill="#7B88A1">KeePassXC-compatible · TUI + CLI · Go</text>
+  </g>
+</svg>
