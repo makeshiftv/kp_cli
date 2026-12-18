@@ -79,7 +79,7 @@ func configPath() string {
 }
 
 func loadConfig() Config {
-	c := Config{Theme: themes[1].Name, ClearSeconds: 15, LockMinutes: 5}
+	c := Config{Theme: "Nord", ClearSeconds: 15, LockMinutes: 5}
 	if b, err := os.ReadFile(configPath()); err == nil {
 		json.Unmarshal(b, &c) // bad file = defaults; settings screen rewrites it
 	}

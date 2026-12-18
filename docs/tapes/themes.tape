@@ -9,7 +9,7 @@ Down 3
 Sleep 500ms
 Type "T"
 Sleep 1.2s
-Down@1.2s 10
+Down@1.2s 11
 Sleep 1.5s
 Escape
 Sleep 500ms
