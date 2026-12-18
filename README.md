@@ -2,6 +2,21 @@
 
 A KeePassXC-compatible password vault for the terminal. Built with Go and Bubble Tea v2.
 
+## Install
+
+Download a binary for your platform from [Releases](https://github.com/makeshiftv/kp_cli/releases), rename it to `kp` and put it on your `PATH` (on macOS/Linux: `chmod +x kp`). The macOS binaries are unsigned, so Gatekeeper blocks them on first run: `xattr -d com.apple.quarantine kp`, or right-click the file and choose Open.
+
+Or build from source (Go 1.26+):
+
+```sh
+git clone https://github.com/makeshiftv/kp_cli && cd kp_cli
+make install               # config is kept in this checkout's .kp/
+```
+
+`go install …@latest` does not work: the module vendors a patched gokeepasslib through a `replace` directive.
+
+## Usage
+
 ```sh
 make build                 # or: make install
 kp                         # first run: open an existing .kdbx or create a new one (^f browses files)

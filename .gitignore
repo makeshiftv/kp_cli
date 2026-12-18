@@ -2,3 +2,4 @@ kp
 .kp/
 *.bak
 /*.kdbx
+dist/
