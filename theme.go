@@ -58,9 +58,9 @@ type Config struct {
 	Theme        string  `json:"theme"`
 	ClearSeconds int     `json:"clear_seconds"`
 	LockMinutes  int     `json:"lock_minutes"`
-	ReadOnly     bool    `json:"read_only,omitempty"`      // unlock screen's read-only toggle
-	Square       bool    `json:"square_buttons,omitempty"` // no rounded button caps (they need a Nerd Font)
-	ListFrac     float64 `json:"list_width,omitempty"`     // list's share of the width, set by dragging the split; 0 = default
+	ReadOnly     bool    `json:"read_only,omitempty"`  // unlock screen's read-only toggle
+	Square       bool    `json:"square_buttons"`       // no rounded button caps (they need a Nerd Font)
+	ListFrac     float64 `json:"list_width,omitempty"` // list's share of the width, set by dragging the split; 0 = default
 }
 
 // configHome pins where the config lives. `make` sets it to this project's .kp
@@ -79,7 +79,8 @@ func configPath() string {
 }
 
 func loadConfig() Config {
-	c := Config{Theme: "Nord", ClearSeconds: 15, LockMinutes: 5}
+	// Terminal.app's stock fonts lack the Nerd Font caps, so square buttons there unless set.
+	c := Config{Theme: "Nord", ClearSeconds: 15, LockMinutes: 5, Square: os.Getenv("TERM_PROGRAM") == "Apple_Terminal"}
 	if b, err := os.ReadFile(configPath()); err == nil {
 		json.Unmarshal(b, &c) // bad file = defaults; settings screen rewrites it
 	}
