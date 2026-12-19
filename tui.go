@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
@@ -80,6 +81,7 @@ type model struct {
 	pw            textinput.Model
 	unlocking     bool
 	unlockErr     string
+	spin          spinner.Model // shown while unlocking or creating
 
 	// main
 	search    textinput.Model
@@ -89,7 +91,9 @@ type model struct {
 	cur, off  int
 	detail    bool // narrow layout: detail pane open
 	reveal    bool
-	delAsk    string // set: the detail pane asks to delete the selected row
+	delAsk    string  // set: the detail pane asks to delete the selected row
+	dsc       *scroll // detail pane scroll; pointer so View can record the limit that Update clamps to
+	dfocus    bool    // wide layout: arrow keys scroll the detail pane instead of moving in the list (→ / ←)
 
 	modal modal
 	// form and st are pointers so model stays under Go's 64 KB limit for stack
@@ -113,6 +117,11 @@ type model struct {
 	clipOSC    bool
 }
 
+// scroll is a pane's scroll offset; View sets max, which only it can measure.
+type scroll struct{ off, max int }
+
+func (s *scroll) by(d int) { s.off = min(max(s.off+d, 0), s.max) }
+
 type start struct {
 	create bool
 	in     [4]textinput.Model // path, key file (open) | password, confirm (create)
@@ -135,6 +144,8 @@ func (s start) fields() []int {
 // or doesn't exist yet (then prefilled in create mode).
 func newModel(path, keyfile string) model {
 	m := model{keyfile: keyfile, cfg: loadConfig(), now: time.Now(), lastInput: time.Now(), form: &form{}}
+	m.dsc = &scroll{}
+	m.spin = spinner.New(spinner.WithSpinner(spinner.MiniDot))
 	m.readOnly = m.cfg.ReadOnly
 	m.pw = newInput("master password", true)
 	m.search = newInput("Search", false)
@@ -283,13 +294,13 @@ func (m model) submitStart() (tea.Model, tea.Cmd) {
 		return m, m.startFocus(2)
 	}
 	s.busy, s.err = true, ""
-	return m, func() tea.Msg {
+	return m, tea.Batch(m.spin.Tick, func() tea.Msg {
 		if err := Create(path, pw); err != nil {
 			return createdMsg{nil, err}
 		}
 		v, err := Open(path, pw, "")
 		return createdMsg{v, err}
-	}
+	})
 }
 
 // remember makes plain `kp` reopen this database next time.
@@ -324,6 +335,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.lock("Locked after inactivity"))
 		}
 		return m, tea.Batch(append(cmds, tick())...)
+
+	case spinner.TickMsg:
+		if !m.unlocking && !m.start.busy {
+			return m, nil // stop ticking
+		}
+		var cmd tea.Cmd
+		m.spin, cmd = m.spin.Update(msg)
+		return m, cmd
 
 	case unlockedMsg:
 		m.unlocking = false
@@ -498,13 +517,13 @@ func (m model) startUnlock() (tea.Model, tea.Cmd) {
 	}
 	m.unlocking, m.unlockErr = true, ""
 	path, pw, kf, ro := m.path, m.pw.Value(), m.keyfile, m.readOnly
-	return m, func() tea.Msg {
+	return m, tea.Batch(m.spin.Tick, func() tea.Msg {
 		v, err := Open(path, pw, kf)
 		if v != nil && ro {
 			v.ReadOnly = true
 		}
 		return unlockedMsg{v, err}
-	}
+	})
 }
 
 func (m model) keyMain(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -542,11 +561,31 @@ func (m model) keyMain(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if m.inDetail() { // the detail pane has focus: arrows scroll it, ← hands focus back
+		if d, ok := map[string]int{"up": -1, "k": -1, "down": 1, "j": 1, "pgup": -m.pageRows(), "pgdown": m.pageRows(),
+			"home": -1 << 20, "g": -1 << 20, "end": 1 << 20, "G": 1 << 20}[k]; ok {
+			m.dsc.by(d)
+			return m, nil
+		}
+		if k == "left" || k == "h" {
+			m.dfocus, m.detail = false, false
+			return m, nil
+		}
+	}
+
 	switch k {
 	case "q":
 		return m, m.quit()
 	case "/":
 		return m, m.focusSearch()
+	case "right", "l": // focus the detail pane (narrow: open it)
+		if _, ok := m.selected(); ok {
+			if m.narrow() {
+				m.detail = true
+			} else {
+				m.dfocus = true
+			}
+		}
 	case "up", "k":
 		m.move(-1)
 	case "down", "j":
@@ -563,6 +602,8 @@ func (m model) keyMain(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.activate()
 	case "esc": // one step back: detail pane, then search, then up a folder
 		switch {
+		case m.dfocus:
+			m.dfocus = false
 		case m.detail:
 			m.detail = false
 		case m.search.Value() != "":
@@ -597,10 +638,20 @@ func (m model) keyMain(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.reveal = !m.reveal
 	case "c", "u", "o", "t":
 		return m, m.copyField(k)
+	case "1", "2", "3", "4", "5", "6", "7", "8", "9": // custom attributes, in the detail pane's order
+		if it, ok := m.selected(); ok {
+			if attrs := it.Attrs(); int(k[0]-'1') < len(attrs) {
+				return m, m.copyField("attr:" + attrs[k[0]-'1'].Key)
+			}
+		}
 	case "s", ",":
 		m.modal, m.setCur = modalSettings, 0
 	case "ctrl+l", "L":
 		return m, m.lock("Locked")
+	case "ctrl+d":
+		m.dsc.by(m.pageRows() / 2)
+	case "ctrl+u":
+		m.dsc.by(-m.pageRows() / 2)
 	}
 	return m, nil
 }
@@ -946,9 +997,13 @@ func (m model) onHit(h hitMsg) (tea.Model, tea.Cmd) {
 			m.previewTheme(m.themeCur + dir)
 		case m.form.active && m.form.picking:
 			m.pickMove(dir)
+		case m.form.active && !m.form.gen && !m.form.bigNotes && prefix == "f:":
+			m.form.sc.by(3 * dir)
 		case prefix != "":
 		case id == "list" || strings.HasPrefix(id, "row:"):
 			m.move(dir)
+		case id == "detail" || id == "reveal" || strings.HasPrefix(id, "copy:"):
+			m.dsc.by(3 * dir)
 		}
 		return m, nil
 	}
@@ -1000,7 +1055,7 @@ func (m model) onHit(h hitMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.cur = i
-		m.reveal = false
+		m.reveal, m.dsc.off, m.dfocus = false, 0, false
 		m.clampScroll()
 	case "crumb":
 		m.openFolder(arg, "")
@@ -1148,16 +1203,19 @@ func (m *model) blockedRO() bool {
 
 func (m *model) focusSearch() tea.Cmd {
 	m.searching = true
-	m.detail = false
+	m.detail, m.dfocus = false, false
 	return m.search.Focus()
 }
+
+// inDetail: arrow keys go to the detail pane (focused with →, or open on a narrow screen).
+func (m model) inDetail() bool { return m.dfocus && !m.narrow() || m.narrow() && m.detail }
 
 func (m *model) move(d int) {
 	if len(m.rows) == 0 {
 		return
 	}
 	m.cur = min(max(m.cur+d, 0), len(m.rows)-1)
-	m.reveal = false
+	m.reveal, m.dsc.off, m.dfocus = false, 0, false
 	m.clampScroll()
 }
 
@@ -1400,7 +1458,7 @@ func (m model) viewUnlock(c *canvas) {
 	status := "" // keys sit on the buttons; this line is for progress and errors
 	switch {
 	case m.unlocking:
-		status = s.accent.Render("Unlocking…")
+		status = s.accent.Render(m.spin.View() + " Unlocking…")
 	case strings.HasPrefix(m.unlockErr, "Locked"):
 		status = s.muted.Render(m.unlockErr + " · enter password to continue")
 	case m.unlockErr != "":
@@ -1493,7 +1551,7 @@ func (m model) viewStart(c *canvas) {
 	status := s.muted.Render("tab next field")
 	switch {
 	case st.busy:
-		status = s.accent.Render("Creating database…")
+		status = s.accent.Render(m.spin.View() + " Creating database…")
 	case st.err != "":
 		status = s.err.Render(ansi.Truncate(st.err, iw, "…"))
 	}
@@ -1567,6 +1625,8 @@ func (m model) viewPane(c *canvas, x, y, w, h int) {
 		m.viewPicker(c, x, y, w, h)
 	case m.form.active && m.form.gen:
 		m.viewGen(c, x, y, w, h)
+	case m.form.active && m.form.bigNotes:
+		m.viewNotesBig(c, x, y, w, h)
 	case m.form.active:
 		m.viewEditor(c, x, y, w, h)
 	case m.prompt.active:
@@ -1578,7 +1638,7 @@ func (m model) viewPane(c *canvas, x, y, w, h int) {
 
 func (m model) viewList(c *canvas, x, y, w, h int) {
 	s := m.st
-	focused := m.modal == modalNone && !m.form.active && !m.prompt.active
+	focused := m.modal == modalNone && !m.form.active && !m.prompt.active && !m.dfocus
 	c.put(x, y, 1, s.pane(focused).Width(w).Height(h).Render(""), "list")
 	iw := w - 4
 	ix := x + 2
@@ -1691,8 +1751,9 @@ func (m model) viewCrumbs(c *canvas, x, y, w int, searching bool) {
 
 func (m model) viewDetail(c *canvas, x, y, w, h int) {
 	s := m.st
-	c.put(x, y, 1, s.pane(false).Width(w).Height(h).Render(""), "")
+	c.put(x, y, 1, s.pane(m.dfocus && m.modal == modalNone).Width(w).Height(h).Render(""), "detail")
 	iw, ix := w-4, x+2
+	m.dsc.max = 0 // set below if an entry overflows
 	if r, ok := m.selectedRow(); ok && r.kind != rowEntry {
 		m.viewFolderDetail(c, ix, y, iw, h, r)
 		return
@@ -1715,11 +1776,19 @@ func (m model) viewDetail(c *canvas, x, y, w, h int) {
 	c.put(ix, cy, 2, s.bigTitle.Render(ansi.Truncate(it.Title(), iw, "…")), "")
 	cy += step // folder is already in the breadcrumb
 
+	// everything below the title scrolls: rows are queued at their content row
+	// (vy), then drawn once the total height, and so the offset's limit, is known
+	top, lim := cy, bottom-1 // keep a blank row above the actions
+	vy := 0
+	type line struct {
+		vy   int
+		draw func(sy int)
+	}
+	var lines []line
+	add := func(f func(sy int)) { lines = append(lines, line{vy, f}) }
+
 	lw := min(11, max(iw/4, 10)) // fits "Username" / "Password"
 	field := func(label, val string, chips ...[3]string) {
-		if cy >= bottom { // no room left above the action row
-			return
-		}
 		chipW := 0
 		var rendered []string
 		for _, ch := range chips {
@@ -1727,15 +1796,17 @@ func (m model) viewDetail(c *canvas, x, y, w, h int) {
 			rendered = append(rendered, r)
 			chipW += lipgloss.Width(r) + 1
 		}
-		c.put(ix, cy, 2, s.label.Render(ansi.Truncate(label, lw-1, "")), "")
-		c.put(ix+lw, cy, 2, ansi.Truncate(val, max(iw-lw-chipW-1, 4), "…"), "")
-		cx := ix + iw
-		for i := len(chips) - 1; i >= 0; i-- {
-			cx -= lipgloss.Width(rendered[i])
-			c.put(cx, cy, 3, rendered[i], chips[i][2])
-			cx--
-		}
-		cy += step
+		add(func(sy int) {
+			c.put(ix, sy, 2, s.label.Render(ansi.Truncate(label, lw-1, "")), "")
+			c.put(ix+lw, sy, 2, ansi.Truncate(val, max(iw-lw-chipW-1, 4), "…"), "")
+			cx := ix + iw
+			for i := len(chips) - 1; i >= 0; i-- {
+				cx -= lipgloss.Width(rendered[i])
+				c.put(cx, sy, 3, rendered[i], chips[i][2])
+				cx--
+			}
+		})
+		vy += step
 	}
 	field("Username", s.value.Render(it.Get("UserName")), [3]string{"u", "copy", "copy:user"})
 	pw := it.Get("Password")
@@ -1769,24 +1840,43 @@ func (m model) viewDetail(c *canvas, x, y, w, h int) {
 	if tags := it.E.Tags; tags != "" {
 		field("Tags", s.accent2.Render(tags))
 	}
-	for _, a := range it.Attrs() {
-		val := s.value.Render(strings.Join(strings.Fields(a.Value), " ")) // one line
-		if a.Protected && !m.reveal {
-			val = s.muted.Render("••••••••")
+	if attrs := it.Attrs(); len(attrs) > 0 {
+		for i, a := range attrs {
+			val := s.value.Render(strings.Join(strings.Fields(a.Value), " ")) // one line
+			if a.Protected && !m.reveal {
+				val = s.muted.Render("••••••••")
+			}
+			k := "" // 1-9 copy the first nine; the rest by click
+			if i < 9 {
+				k = strconv.Itoa(i + 1)
+			}
+			field(a.Key, val, [3]string{k, "copy", "copy:attr:" + a.Key})
 		}
-		field(a.Key, val, [3]string{"", "copy", "copy:attr:" + a.Key})
 	}
 
-	// notes fill remaining space above the action row
-	if notes := strings.TrimSpace(it.Get("Notes")); notes != "" && bottom-cy > 1 {
-		c.put(ix, cy, 2, s.label.Render("Notes"), "")
-		cy++
-		wrapped := strings.Split(lipgloss.NewStyle().Width(iw).Render(notes), "\n")
-		room := bottom - cy - 1
-		if len(wrapped) > room {
-			wrapped = append(wrapped[:max(room-1, 0)], "…")
+	if notes := strings.TrimSpace(it.Get("Notes")); notes != "" {
+		add(func(sy int) { c.put(ix, sy, 2, s.label.Render("Notes"), "") })
+		vy++
+		for _, l := range strings.Split(lipgloss.NewStyle().Width(iw).Render(notes), "\n") {
+			add(func(sy int) { c.put(ix, sy, 2, s.value.Render(l), "") })
+			vy++
 		}
-		c.put(ix, cy, 2, s.value.Render(strings.Join(wrapped, "\n")), "")
+	}
+	end := 0
+	if len(lines) > 0 {
+		end = lines[len(lines)-1].vy + 1
+	}
+	room := max(lim-top, 1)
+	m.dsc.max = max(end-room, 0)
+	m.dsc.off = min(m.dsc.off, m.dsc.max) // a resize can shrink the limit
+	for _, l := range lines {
+		if sy := top + l.vy - m.dsc.off; sy >= top && sy < lim {
+			l.draw(sy)
+		}
+	}
+	if m.dsc.max > 0 { // scroll hint, like the list's
+		pct := fmt.Sprintf(" %d%% ", 100*(m.dsc.off+room)/end)
+		c.put(x+w-2-lipgloss.Width(pct), y+h-1, 2, s.muted.Render(pct), "")
 	}
 	if m.delAsk != "" {
 		m.viewDelAsk(c, ix, bottom, iw)
@@ -1908,8 +1998,10 @@ func (m model) viewFooter(c *canvas) {
 		hints = "↑↓ move  ←→ space change  r new  ⏎ use  esc back"
 	case m.form.active && m.form.focus == sFolder:
 		hints = "tab next  space browse  ⏎ save  esc cancel"
+	case m.form.active && m.form.bigNotes:
+		hints = "^o collapse  ^s save  esc back to form"
 	case m.form.active && m.form.focus == sNotes: // ⏎ is a newline here
-		hints = "tab next  ^s save  esc cancel"
+		hints = "tab next  ^o expand  ^s save  esc cancel"
 	case m.form.active && m.form.focus == sAddAttr:
 		hints = "⏎ add attribute  tab next  ^s save  esc cancel"
 	case m.form.active && m.form.focus >= sAttr0:
@@ -1918,6 +2010,8 @@ func (m model) viewFooter(c *canvas) {
 		hints = "tab next  ←→ change  ⏎ save  esc cancel"
 	case m.prompt.active:
 		hints = "⏎ save  esc cancel"
+	case m.inDetail():
+		hints = "↑↓ scroll  ← back  esc back  q quit"
 	}
 	if m.searching {
 		hints = "type to filter  ↑↓ move  enter done  esc clear"

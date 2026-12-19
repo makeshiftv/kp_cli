@@ -21,22 +21,26 @@ import (
 // ---------- entry editor ----------
 
 type form struct {
-	active  bool
-	add     bool
-	item    Item
-	in      [4]textinput.Model // title, user, password, url
-	notes   textarea.Model
-	focus   int    // a slot (sTitle...)
-	dest    string // folder path the entry is saved into
-	picking bool   // folder picker popup is open
-	pickCur int    // its cursor, an index into vault.Folders
-	reveal  bool
-	err     string
-	gen     bool   // password generator popup is open
-	genCur  int    // its focused row
-	genPw   string // its current suggestion
-	confirm string // set: Save asked this question; Save again writes, esc goes back
-	attrs   []attrRow
+	active   bool
+	add      bool
+	item     Item
+	in       [4]textinput.Model // title, user, password, url
+	notes    textarea.Model
+	focus    int    // a slot (sTitle...)
+	dest     string // folder path the entry is saved into
+	picking  bool   // folder picker popup is open
+	pickCur  int    // its cursor, an index into vault.Folders
+	reveal   bool
+	err      string
+	gen      bool   // password generator popup is open
+	genCur   int    // its focused row
+	genPw    string // its current suggestion
+	confirm  string // set: Save asked this question; Save again writes, esc goes back
+	bigNotes bool   // notes editor takes the whole pane (^o)
+	sc       scroll // form scroll on short panes: the wheel moves it, focus moves pull it along
+	scFocus  int    // the focus sc last followed
+	scRow    int    // and the notes cursor row
+	attrs    []attrRow
 
 	// moving: the form is only the folder picker, moving item (or mvFolder) on choose
 	moving   bool
@@ -216,6 +220,8 @@ func (m *model) openForm(add bool, it Item, focus int) tea.Cmd {
 	f.notes.Placeholder = "Notes"
 	f.notes.CharLimit = 0
 	f.notes.EndOfBufferCharacter = ' '
+	f.notes.DynamicHeight, f.notes.MinHeight = true, 6 // grows with the text; the form scrolls instead
+	f.notes.MaxHeight = 0                              // no cap, and no 99-line input limit (MaxHeight doubles as one)
 	f.notes.SetValue(vals.Notes)
 	for _, a := range vals.Attrs {
 		f.attrs = append(f.attrs, newAttrRow(a))
@@ -310,6 +316,17 @@ func (m model) keyForm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.form.gen {
 		return m.keyGen(msg)
 	}
+	if m.form.bigNotes { // every key types, except these
+		switch msg.String() {
+		case "esc", "ctrl+o":
+			m.form.bigNotes = false
+			return m, nil
+		case "ctrl+s": // the save question shows in the form
+			m.form.bigNotes = false
+			return m.submitForm()
+		}
+		return m, m.updateFormInput(msg)
+	}
 	if m.form.confirm != "" {
 		switch msg.String() {
 		case "enter", "ctrl+s", "y":
@@ -369,6 +386,11 @@ func (m model) keyForm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "left", "right":
 		if s := m.form.focus; s >= sMode && s <= sDigits {
 			m.formAdjust(s, map[string]int{"left": -1, "right": 1}[k])
+			return m, nil
+		}
+	case "ctrl+o":
+		if inNotes {
+			m.form.bigNotes = true
 			return m, nil
 		}
 	case "ctrl+g":
@@ -535,7 +557,20 @@ func (m model) hitForm(arg string) (tea.Model, tea.Cmd) {
 	if m.form.gen {
 		return m.hitGen(arg)
 	}
+	if m.form.bigNotes {
+		switch arg {
+		case "nbig":
+			m.form.bigNotes = false
+		case "save":
+			m.form.bigNotes = false
+			return m.submitForm()
+		}
+		return m, nil // clicks in the text are the textarea's
+	}
 	switch arg {
+	case "nbig":
+		m.form.bigNotes = true
+		return m, m.formFocus(sNotes)
 	case "attr+":
 		return m, m.addAttr()
 	case "pick":
@@ -683,9 +718,13 @@ func (m model) viewEditor(c *canvas, x, y, w, h int) {
 		nameSlot, valSlot := sAttr0+2*i, sAttr0+2*i+1
 		add(nameSlot, 1, func(y int) {
 			focused := f.focus == nameSlot || f.focus == valSlot
-			bar, fw, cx := " ", iw-nw-1, ix+iw
+			fw, cx := iw-nw-1, ix+iw
 			if focused {
-				bar = s.bar.Render("▌")
+				bx := ix + nw // the bar sits just left of the focused input: the gap, or the pane's padding
+				if f.focus == nameSlot {
+					bx = ix - 1
+				}
+				c.put(bx, y, 3, s.bar.Render("▌"), "")
 				prot := map[bool]string{true: "protected", false: "protect"}[a.protected]
 				for _, ch := range [][3]string{{"^d", "×", "f:attrx:"}, {"^p", prot, "f:attrp:"}} {
 					r := s.keyChip(ch[0], ch[1])
@@ -699,7 +738,6 @@ func (m model) viewEditor(c *canvas, x, y, w, h int) {
 			fitInput(&name, max(nw-3, 3))
 			fitInput(&val, max(fw-3, 4))
 			c.put(ix, y, 2, s.field.Width(nw).Render(name.View()), "f:"+strconv.Itoa(nameSlot))
-			c.put(ix+nw, y, 2, bar, "")
 			c.put(ix+nw+1, y, 2, s.field.Width(max(fw, 6)).Render(val.View()), "f:"+strconv.Itoa(valSlot))
 		})
 	}
@@ -714,23 +752,38 @@ func (m model) viewEditor(c *canvas, x, y, w, h int) {
 	})
 	gap()
 
-	// notes take whatever height is left (2-6 lines)
+	// notes are as tall as their text (DynamicHeight, at least 6 lines), or the room
+	// left if that's more; long notes make the form scroll. Sized on the form (a
+	// pointer) so Update wraps and grows with the size shown.
 	used := 0
 	for _, it := range items {
 		used += it.h
 	}
 	bodyTop, bodyBottom := y+3, y+h-4 // below the title, above the buttons
-	notesH := min(max(bodyBottom-bodyTop+1-used-1, 2), 6)
-	add(sNotes, notesH+1, func(y int) {
-		c.put(ix, y, 2, label(sNotes), "f:"+strconv.Itoa(sNotes))
-		n := f.notes
-		n.SetWidth(iw - 2)
-		n.SetHeight(notesH)
-		c.put(ix, y+1, 2, s.field.Width(iw).Render(n.View()), "f:"+strconv.Itoa(sNotes))
+	room := bodyBottom - bodyTop + 1
+	f.notes.SetWidth(iw - 2) // with DynamicHeight this also sizes it to the wrapped text
+	textH := f.notes.Height()
+	// ponytail: the textarea doesn't export the cursor's wrapped row; a 1-row view
+	// scrolls to it, so its offset is the row. (Cursor() would, but only with the real terminal cursor.)
+	f.notes.SetHeight(1)
+	cursorRow := f.notes.ScrollYOffset()
+	notesH := max(bodyBottom-bodyTop+1-used-1, textH)
+	f.notes.SetHeight(notesH)           // everything fits: back to the top
+	add(sNotes, notesH+1, func(y int) { // may be taller than the pane: draws only its rows in view
+		bodyEnd := bodyTop + room
+		if y >= bodyTop {
+			c.put(ix, y, 2, label(sNotes), "f:"+strconv.Itoa(sNotes))
+			chip := s.keyChip("^o", "expand")
+			c.put(ix+iw-lipgloss.Width(chip), y, 3, chip, "f:nbig")
+		}
+		for i, l := range strings.Split(s.field.Width(iw).Render(f.notes.View()), "\n") {
+			if ly := y + 1 + i; ly >= bodyTop && ly < bodyEnd {
+				c.put(ix, ly, 2, l, "f:"+strconv.Itoa(sNotes))
+			}
+		}
 	})
 
 	// scroll so the focused row stays visible when the pane is short
-	room := bodyBottom - bodyTop + 1
 	top, focusTop, focusH := 0, 0, 1
 	for _, it := range items {
 		if it.slot == f.focus || it.slot >= sAttr0 && it.slot == f.focus&^1 { // an attribute row holds two slots
@@ -738,10 +791,19 @@ func (m model) viewEditor(c *canvas, x, y, w, h int) {
 		}
 		top += it.h
 	}
-	off := 0
-	if top > room {
-		off = min(max(focusTop+focusH-room, 0), top-room)
+	rowTop, rowEnd := focusTop, focusTop+focusH // what must be visible
+	if f.focus == sNotes {                      // just the cursor's row, not the whole (maybe long) box
+		rowTop = focusTop + 1 + cursorRow
+		rowEnd = rowTop + 1
 	}
+	// focus or the notes cursor moved: scroll just enough to show it; otherwise leave the wheel's offset alone
+	if f.focus != f.scFocus || f.focus == sNotes && cursorRow != f.scRow {
+		f.sc.off = max(min(f.sc.off, rowTop), rowEnd-room)
+		f.scFocus, f.scRow = f.focus, cursorRow
+	}
+	f.sc.max = max(top-room, 0)
+	f.sc.by(0) // clamp: the pane may have grown
+	off := f.sc.off
 
 	c.put(ix, y+1, 2, s.bigTitle.Render(head), "")
 	if top > room {
@@ -750,7 +812,7 @@ func (m model) viewEditor(c *canvas, x, y, w, h int) {
 	}
 	line := 0
 	for _, it := range items {
-		if line >= off && line+it.h-off <= room {
+		if line >= off && line+it.h-off <= room || it.slot == sNotes && line < off+room && line+it.h > off {
 			it.draw(bodyTop + line - off)
 		}
 		line += it.h
@@ -768,6 +830,28 @@ func (m model) viewEditor(c *canvas, x, y, w, h int) {
 	save := s.btn("Save ⏎")
 	c.put(ix, by, 3, save, "f:save")
 	c.put(ix+lipgloss.Width(save)+1, by, 3, cancel, "f:cancel")
+}
+
+// viewNotesBig is the notes editor with the whole pane: the form's small box
+// is 2-6 lines, too little for long notes.
+func (m model) viewNotesBig(c *canvas, x, y, w, h int) {
+	s, f := m.st, m.form
+	c.put(x, y, 1, s.pane(true).Width(w).Height(h).Render(""), "f:pane")
+	iw, ix := w-4, x+2
+	chip := s.keyChip("^o", "collapse")
+	title := s.bigTitle.Render("Notes")
+	if t := f.in[sTitle].Value(); t != "" {
+		title += s.muted.Render(ansi.Truncate(" · "+t, max(iw-lipgloss.Width(title)-lipgloss.Width(chip)-2, 0), "…"))
+	}
+	c.put(ix, y+1, 2, title, "")
+	c.put(ix+iw-lipgloss.Width(chip), y+1, 3, chip, "f:nbig")
+	f.notes.SetWidth(iw - 2)
+	f.notes.SetHeight(max(h-7, 2)) // title, gap, field border, gap, buttons
+	c.put(ix, y+3, 2, s.field.Width(iw).Render(f.notes.View()), "")
+	by := y + h - 2
+	save := s.btn("Save ^s")
+	c.put(ix, by, 3, save, "f:save")
+	c.put(ix+lipgloss.Width(save)+1, by, 3, s.ghost("Back to form", "esc"), "f:nbig")
 }
 
 // ---------- folder picker: takes over the editor pane, like the file browser ----------

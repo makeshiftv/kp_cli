@@ -54,7 +54,10 @@ Every image comes from a fake vault. Regenerate them with `make screenshots` (ne
 | `F` / `r` | new folder here / rename selected folder | click `Folder` / `Rename` |
 | `m` | move the selected entry or folder to another folder (a picker in the pane); in the recycle bin this is **Restore** | click `Move` / `Restore` |
 | `d` | delete the selected entry or folder: asks in the pane, then moves it to the recycle bin (permanent inside the bin) | click `Delete` |
+| `→` / `←` | focus the detail pane / back to the list; while it's focused `↑↓` `pgup pgdn` `home end` scroll it | |
+| `^d` / `^u` | scroll the detail pane half a page (long notes, many attributes) | wheel over the pane |
 | `c` `u` `t` `o` | copy password / username / TOTP / URL | click `copy` |
+| `1`–`9` | copy custom attribute 1–9 (in the detail pane's order) | click `copy` |
 | `space` | reveal password | click `show` |
 | `e` / `n` | edit / new entry in the detail pane (no pop-ups): fields, folder (`←→`), TOTP, custom attributes; `⏎` saves, `esc` cancels, `^g` generate, `^r` reveal | click `Edit` / `New` |
 | `T` | theme picker: `↑↓` previews, `enter` keeps, `esc` restores | click `Theme` |
@@ -80,7 +83,9 @@ New databases are KDBX 4 with ChaCha20 and Argon2id at KeePassXC's default cost 
 
 TOTP is a section of the entry editor (or click **Set up TOTP** in the detail pane), modelled on KeePassXC's dialog: a secret key (base32, or paste a whole `otpauth://` URI), then Default (RFC 6238), Steam, or Custom (algorithm, time step, code size), with a live code preview. Emptying the secret removes TOTP. It is stored as KeePassXC stores it (an `otp` attribute with an `otpauth://` URI), so codes match KeePassXC.
 
-Custom attributes (KeePassXC's "Additional attributes") are a section of the editor: `⏎` on **+ Add attribute** adds a name/value row, `^p` protects the value (masked like a password, `^r` reveals), `^d` removes the row. The detail pane lists them with a copy button; `kp show -a <name>` prints one.
+Custom attributes (KeePassXC's "Additional attributes") are a section of the editor: `⏎` on **+ Add attribute** adds a name/value row, `^p` protects the value (masked like a password, `^r` reveals), `^d` removes the row. The detail pane lists them with a copy button (`1`–`9` for the first nine); `kp show -a <name>` prints one.
+
+Notes in the editor grow with their text, and the form scrolls to keep the cursor in view (wheel too). `^o` opens them full-pane; `esc` returns to the form.
 
 Deleting works as in KeePassXC: entries and folders go to the Recycle Bin (created on first delete), which is listed like a folder but left out of search, `ls` and entry lookup. Deleting inside the bin is permanent and recorded so a KeePassXC merge won't bring it back. To restore an entry or folder, select it in the bin and press `m` (Restore), then pick where it goes. The bin is always on: kp turns it on in any database it opens (saved with the next change), and the bin itself can't be deleted or moved.
 
